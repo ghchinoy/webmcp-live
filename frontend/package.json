@@ -19,7 +19,7 @@
     "@ffmpeg/core": "0.12.10",
     "@ffmpeg/ffmpeg": "0.12.15",
     "@ffmpeg/util": "0.12.2",
-    "@ghchinoy/livebridge": "^0.6.0",
+    "@ghchinoy/livebridge": "^0.7.0",
     "lit": "^3.3.3"
   },
   "devDependencies": {

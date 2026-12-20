@@ -235,9 +235,23 @@ Host checklist (to fill in):
 3. Same request via Gemini Live and via Chrome's agent, side by side: same
    tool calls?
 
-## 1g. WebMCP spec parity & Best Practices review (2026-12-13)
+## 1g. WebMCP spec parity & Best Practices review (2026-12-13, updated 2026-12-20)
 
-Reviewed against `github.com/webmachinelearning/webmcp` `main` (`1fb314b`, Dec 10, 2026) and the linked Chrome WebMCP Best Practices guide:
+Originally reviewed on 2026-12-13 against `github.com/webmachinelearning/webmcp` `main` (`1fb314b`, Dec 10, 2026) and the linked Chrome WebMCP Best Practices guide, and updated on 2026-12-20 for PR #416 (`fe892a9`, Dec 14), PR #420 (`2821e35`, Dec 18), and Issue #419:
+
+- **Dual-surface WebMCP adapter (`window.toolManager` + `document.modelContext`, PRs #416/#420 & Issue #419):**
+  `ToolHost` now detects `window.toolManager` first (registering with
+  `naturalLanguageProperties`, reading metadata from `naturalLanguageProperties`,
+  and executing via `Tool#execute()`) while preserving full backward
+  compatibility with Chrome 154–159 Origin Trial (`document.modelContext`, flat
+  descriptors, and `executeTool()`). Execution parsing accepts both serialized
+  JSON strings and parsed JSON objects (Issue #419).
+- **Live external agent lifecycle events (`toolactivated` / `toolcancel`):**
+  `ToolHost` subscribes to `toolactivated` and `toolcancel` on the active
+  WebMCP surface, attributes caller ownership (`live` / `app` / `external`),
+  updates the busy indicator (`running`), and surfaces external activation and
+  cancellation entries in the **Tool calls** log. The header badge and
+  **WebMCP diagnostics** panel report the detected surface and execution mode.
 
 - **Async readiness & teardown (`waitForToolsUntil`, PRs #373/#395/#400):**
   `WebmcpToolHost` now wraps `document.modelContext.waitForToolsUntil(promise)`,

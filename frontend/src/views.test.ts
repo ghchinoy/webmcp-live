@@ -24,6 +24,7 @@ import { renderProseWithBdi, type WebmcpLab } from './app';
 import type { Asset } from './board';
 import './board-thumbs';
 import type { BoardThumbs } from './board-thumbs';
+import { FakeModelContext } from './test-utils';
 
 const fake = (i: number): Asset => ({
   id: `a${i}`,
@@ -341,5 +342,72 @@ describe('Luminous 0.15–0.19 patterns in webmcp-lab', () => {
     });
     el.remove();
     localStorage.removeItem('webmcp-live.settings');
+  });
+
+  it('displays window.toolManager surface, Tool.execute() mode, and live external toolactivated/toolcancel events', async () => {
+    const tm = new FakeModelContext('toolManager');
+    const win = window as unknown as { toolManager?: unknown };
+    const prev = win.toolManager;
+    win.toolManager = tm;
+    try {
+      const el = document.createElement('webmcp-lab') as WebmcpLab;
+      document.body.append(el);
+      await vi.waitFor(async () => {
+        expect((await el.host.list()).length).toBeGreaterThan(0);
+      });
+      await el.updateComplete;
+
+      const root = el.shadowRoot!;
+      const badge = root.querySelector('.badge');
+      expect(badge?.textContent?.trim()).toBe('WebMCP: window.toolManager');
+
+      const diagText = [...root.querySelectorAll('.diag dd')].map((dd) =>
+        dd.textContent?.trim(),
+      );
+      expect(diagText).toContain('window.toolManager (using webmcp)');
+      expect(diagText).toContain('Tool.execute()');
+
+      // Simulate an external agent activating and cancelling a tool.
+      tm.dispatchEvent(
+        Object.assign(new Event('toolactivated'), { toolName: 'filter_image' }),
+      );
+      await el.updateComplete;
+      expect(root.querySelector('.busy')?.textContent).toContain(
+        'filter_image',
+      );
+      const logAfterActivate = [...root.querySelectorAll('.log li')].map((li) =>
+        li.textContent?.trim(),
+      );
+      expect(
+        logAfterActivate.some(
+          (t) =>
+            t?.includes('filter_image') &&
+            t?.includes('other agent') &&
+            t?.includes('activated'),
+        ),
+      ).toBe(true);
+
+      tm.dispatchEvent(
+        Object.assign(new Event('toolcancel'), { toolName: 'filter_image' }),
+      );
+      await el.updateComplete;
+      expect(root.querySelector('.busy')).toBeNull();
+      const logAfterCancel = [...root.querySelectorAll('.log li')].map((li) =>
+        li.textContent?.trim(),
+      );
+      expect(
+        logAfterCancel.some(
+          (t) =>
+            t?.includes('filter_image') &&
+            t?.includes('other agent') &&
+            t?.includes('cancelled'),
+        ),
+      ).toBe(true);
+
+      el.remove();
+    } finally {
+      if (prev === undefined) delete win.toolManager;
+      else win.toolManager = prev;
+    }
   });
 });

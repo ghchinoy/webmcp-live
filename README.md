@@ -1,7 +1,7 @@
 # WebMCP × Gemini Live Studio
 
 A voice-driven browser image studio whose 17 capabilities are registered once as
-[WebMCP](https://github.com/webmachinelearning/webmcp) tools (`document.modelContext`)
+[WebMCP](https://github.com/webmachinelearning/webmcp) tools (`window.toolManager` on Dec 2026 CG draft browsers or `document.modelContext` on Chrome 154–159 Origin Trial)
 and bridged to **Gemini Live** (`gemini-4-live` / `gemini-3.8-live`) through
 [`github.com/ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge) and
 [`@ghchinoy/livebridge`](https://www.npmjs.com/package/@ghchinoy/livebridge).
@@ -25,12 +25,15 @@ Live hosted BYOK demo: **[https://webmcp-live.ghc.wtf/](https://webmcp-live.ghc.
 
 ![WebMCP × Gemini Live studio architecture and tool loop](docs/webmcp-architecture-light.webp)
 
-1. On load the page registers its 17 tools with `document.modelContext.registerTool`
-   (Chrome with WebMCP), or with an in-app registry with the same behaviour.
+1. On load the page registers its 17 tools with `window.toolManager.registerTool`
+   (Dec 2026 CG draft, with `naturalLanguageProperties`) or
+   `document.modelContext.registerTool` (Chrome 154–159 Origin Trial), or with
+   an in-app registry with the same behaviour.
 2. **Start voice session** discovers the tools with `getTools()` and sends them
    in the first WebSocket message. The server validates them (name allowlist,
    caps on count/description/schema size) and declares them to Live.
-3. Each Live `toolCall` goes to the page, which runs it with `executeTool()`.
+3. Each Live `toolCall` goes to the page, which runs it with `tool.execute()`
+   (Dec 2026 CG draft) or `executeTool()` (Chrome 154–159 Origin Trial).
    The JSON result goes back as a `FunctionResponse`. With **see results** on, the
    result image is attached inline inside `FunctionResponse.Parts` so the model
    can describe or check its own output in the same turn.
@@ -45,11 +48,13 @@ make run
 ```
 
 To use real WebMCP, open the page in Chrome 154+ with
-`chrome://flags/#enable-webmcp-testing` enabled. The header badge reads
-**WebMCP: document.modelContext**. Without the flag it reads **in-app registry**,
-and everything still works the same way. Chrome 154 returns schemas and
-takes arguments as JSON strings (unlike the draft); the page handles both forms,
-and **WebMCP diagnostics** in the side panel shows which one the browser uses.
+`chrome://flags/#enable-webmcp-testing` enabled, on a Chrome 159+ Origin Trial
+origin, or on an upcoming browser implementing `window.toolManager`. The header
+badge reports the active surface (**WebMCP: window.toolManager** or
+**WebMCP: document.modelContext**). Without WebMCP it reads **in-app registry**,
+and everything still works the same way. **WebMCP diagnostics** in the side
+panel shows the detected surface, execution mode (`Tool.execute()` or
+`executeTool()`), and argument form (`object` or `string`).
 
 | Env var | Default | |
 | --- | --- | --- |

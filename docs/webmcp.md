@@ -3,7 +3,7 @@
 > **TL;DR**
 >
 > - **WebMCP lets a web page offer tools to AI agents.** Each tool has a name, a description, a JSON Schema for its input, and a JavaScript `execute` function.
-> - The page registers tools on **`document.modelContext`**. Agents find them with `getTools()` and run them with `executeTool()`.
+> - The page registers tools on **`window.toolManager`** (Dec 2026 W3C CG draft) or **`document.modelContext`** (Chrome 154–159 Origin Trial). Agents find them with `getTools()` and run them with `tool.execute()` (spec head) or `executeTool()` (Origin Trial).
 > - **The tools run inside the open tab**, with the user's session, state and UI. The agent never scrapes the page or clicks buttons.
 > - Think of it as **Approved Tools where the server is the web app**. The browser provides the protocol, so the page isn't at all an MCP server.
 > - It is new: a W3C Community Group draft, shipping in Chrome 154 behind a flag or an Origin Trial. **Design for "WebMCP may not be there"** and keep a fallback.
@@ -43,20 +43,25 @@ same validation, permissions and UI updates as a human click.
 Let's look at a web application capability that this web app exposes, as a tool:
 
 ```js
+// Dec 2026 W3C CG draft (PR #416 + PR #420): window.toolManager + Tool#execute()
+// (Chrome 154–159 Origin Trial uses document.modelContext with flat fields and executeTool().)
+
 // 1. The page registers a tool.
-await document.modelContext.registerTool({
+await window.toolManager.registerTool({
   name: 'crop_image',
-  title: 'Crop image',
-  description: 'Crop an image to a centred aspect ratio.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      asset_id: { type: 'string', description: 'Board asset ID (defaults to selected).' },
-      aspect_ratio: { type: 'string', enum: ['1:1', '16:9', '9:16'], description: 'Target aspect ratio.' },
+  naturalLanguageProperties: {
+    title: 'Crop image',
+    description: 'Crop an image to a centred aspect ratio.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        asset_id: { type: 'string', description: 'Board asset ID (defaults to selected).' },
+        aspect_ratio: { type: 'string', enum: ['1:1', '16:9', '9:16'], description: 'Target aspect ratio.' },
+      },
+      required: ['aspect_ratio'],
     },
-    required: ['aspect_ratio'],
+    annotations: { readOnlyHint: false },
   },
-  annotations: { readOnlyHint: false },
   async execute(input, { signal }) {
     const asset = await cropOnTheBoard(input, signal); // your app code
     return { asset_id: asset.id, width: asset.width, height: asset.height };
@@ -64,10 +69,10 @@ await document.modelContext.registerTool({
 }, { signal: unregisterController.signal });
 
 // 2. An agent discovers the tools...
-const tools = await document.modelContext.getTools();
+const tools = await window.toolManager.getTools();
 
-// 3. ...and calls one. The result comes back as a JSON string.
-const json = await document.modelContext.executeTool(tool, { aspect_ratio: '16:9' });
+// 3. ...and calls one directly on the Tool handle (Chrome 154–159 OT uses document.modelContext.executeTool).
+const result = await tool.execute({ aspect_ratio: '16:9' });
 ```
 
 A few more parts:
@@ -304,36 +309,43 @@ undo stays as the backstop.
 
 ## 7. Implementations (December 2026)
 
-|                                 | Chrome 154 (`154.0.8037.x`)                                                     | CG draft (Dec 2026 head)                                                                                                                              |
-| ------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| How to enable                   | `chrome://flags/#enable-webmcp-testing`, or an Origin Trial token on the origin | Spec head (rolling out across browsers)                                                                                                               |
-| `registerTool({ inputSchema })` | object                                                                          | object (+ `title`, `outputSchema`, `annotations.debugging`; throws `TypeError` if `toJSON()` yields a non-object)                                     |
-| Async readiness                 | not available                                                                   | `waitForToolsUntil(promise)` signals pending async tool registration                                                                                  |
-| `getTools()` items              | `RegisteredTool` dictionary (`window`, plain own properties)                    | `Tool` WebIDL interface (`source: WindowProxy?`, prototype getters: `JSON.stringify(t)` is `{}`, `{ ...t }` copies nothing, opaque registration UUID) |
-| `getTools()` → `inputSchema`    | **JSON string** (`undefined` if omitted)                                        | `object?` (**`null`** if omitted)                                                                                                                     |
-| `executeTool(tool, …)`          | `RegisteredTool` + **JSON string** `inputArguments`; rejections → `UnknownError`| genuine `Tool` instance + optional `object` `inputObject`; rejections → `OperationError`, stale handle → `NotFoundError`, unloaded doc → `AbortError` |
-| Events                          | `toolchange`                                                                    | `toolchange`, `toolactivated`, `toolcancel`                                                                                                           |
-| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)          |
+|                                | Chrome 154–159 (`document.modelContext`)                                                                                                          | CG draft (Dec 2026 head, PR #416 / #420)                                                                                                      |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| Surface & how to enable        | `document.modelContext` (`#enable-webmcp-testing` in Chrome 154, or Origin Trial token in Chrome 159+)                                            | `window.toolManager` (rolling out across browsers; PR #416)                                                                                   |
+| `registerTool(...)` descriptor | flat `{ name, title, description, inputSchema, outputSchema, annotations }`                                                                       | `{ name, naturalLanguageProperties: { title, description, inputSchema, outputSchema, annotations }, execute }` (PR #416)                      |
+| Async readiness                | feature-detected (`waitForToolsUntil` not yet on Chrome 159 OT prototype)                                                                         | `window.toolManager.waitForToolsUntil(promise)` signals pending async tool registration                                                       |
+| `getTools()` items             | Chrome 154: plain `RegisteredTool` (`window`); Chrome 159 OT: `Tool` WebIDL interface (`source`, prototype getters, flat metadata)                | `Tool` WebIDL interface (`source`, `naturalLanguageProperties`, prototype getters, `Tool#execute()`)                                          |
+| `getTools()` → `inputSchema`   | Chrome 154: **JSON string** (`undefined` if omitted); Chrome 159 OT: `object?` (`null` if omitted)                                                | `tool.naturalLanguageProperties.inputSchema` (`object?`, **`null`** if omitted)                                                               |
+| Tool execution                 | `document.modelContext.executeTool(tool, …)` (Chrome 154: JSON string / `UnknownError`; Chrome 159 OT: object / `OperationError`)                 | `tool.execute(argsObj, { signal })` (PR #420; Issue #419 tracks returning parsed JSON values instead of JSON strings)                         |
+| Events                         | `toolchange` (Chrome 154); `toolchange`, `toolactivated`, `toolcancel` on `document.modelContext` (Chrome 159 OT)                                 | `toolchange`, `toolactivated`, `toolcancel` on `window.toolManager`                                                                           |
+| Browsers & agents              | Chrome (OT 149+), Edge (OT 150+)                                                                                                                  | Chrome (OT 149+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)   |
 
-A small compatibility shim covers both:
+A small dual-surface compatibility shim covers Chrome 154, Chrome 159 Origin Trial, and the December 2026 CG draft:
 
 ```ts
-// Check Tool.source (post-PR #348) first, falling back to RegisteredTool.window (Chrome 154).
+// 1. Prefer window.toolManager (Dec 2026 CG draft), falling back to document.modelContext (Chrome 154–159 OT).
+const surface = window.toolManager ?? document.modelContext;
+
+// 2. Read metadata from naturalLanguageProperties (PR #416) or top-level properties (legacy).
+const meta = t.naturalLanguageProperties ?? t;
 const isOwnWindow = 'source' in t ? t.source === window : !t.window || t.window === window;
 const schema =
-  t.inputSchema == null || t.inputSchema === ''
+  meta.inputSchema == null || meta.inputSchema === ''
     ? undefined
-    : typeof t.inputSchema === 'string'
-      ? JSON.parse(t.inputSchema)
-      : t.inputSchema;
+    : typeof meta.inputSchema === 'string'
+      ? JSON.parse(meta.inputSchema)
+      : meta.inputSchema;
 
-// Pass the live Tool object from getTools() unmodified (never spread/clone it).
-try {
-  return await mc.executeTool(t, args, { signal });       // spec shape
-} catch (e) {
-  if (!/parse input arguments/i.test(String(e))) throw e;
-  return await mc.executeTool(t, JSON.stringify(args), { signal }); // Chrome 154
-}
+// 3. Call Tool#execute() (PR #420) when present, otherwise executeTool() (with Chrome 154 string retry).
+//    Handle both JSON strings and parsed JSON objects (Issue #419).
+const raw =
+  typeof t.execute === 'function'
+    ? await t.execute(args, { signal })
+    : await surface.executeTool(t, args, { signal }).catch((e) => {
+        if (!/parse input arguments/i.test(String(e))) throw e;
+        return surface.executeTool(t, JSON.stringify(args), { signal });
+      });
+const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
 ```
 
 The first host test of this app failed for this reason. Every schema

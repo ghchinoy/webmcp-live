@@ -49,9 +49,10 @@ optional beats if you have time or the audience asks. A one-page
 
 ### 1. The setup in one sentence (30 s)
 
-> "This page registers 17 tools with the browser through WebMCP:
-> `document.modelContext.registerTool`. Each has a name, a description and a
-> JSON Schema. The voice agent is Gemini Live. It doesn't know this app; it
+> "This page registers 17 tools with the browser through WebMCP
+> (`window.toolManager` on the Dec 2026 spec head, or `document.modelContext`
+> on Chrome 154–159 Origin Trial). Each has a name, a description and a JSON
+> Schema. The voice agent is Gemini Live. It doesn't know this app; it
 > discovers the tools when the session starts and calls them as functions.
 > The tools run right here, in this tab."
 
@@ -126,12 +127,21 @@ thumbnail, the Delete key and **Clear board** use the same undo.)
 End the voice session and open **DevTools → Console**:
 
 ```js
-const tools = await document.modelContext.getTools();
+const surface = window.toolManager ?? document.modelContext;
+const tools = await surface.getTools();
 tools.map((t) => t.name);
-await document.modelContext.executeTool(
-  tools.find((t) => t.name === 'filter_image'),
-  JSON.stringify({ filter: 'sepia' }), // Chrome 154 takes a JSON string; newer spec builds take { filter: 'sepia' }
-);
+const tool = tools.find((t) => t.name === 'filter_image');
+// Dec 2026 spec head (PR #420) uses tool.execute(args);
+// Chrome 159 OT uses document.modelContext.executeTool(tool, args);
+// Chrome 154 takes JSON.stringify(args).
+await (typeof tool.execute === 'function'
+  ? tool.execute({ filter: 'sepia' })
+  : surface.executeTool(
+      tool,
+      typeof tool.inputSchema === 'string'
+        ? JSON.stringify({ filter: 'sepia' })
+        : { filter: 'sepia' },
+    ));
 ```
 
 The image on the stage turns sepia, and **Tool calls** shows the call tagged

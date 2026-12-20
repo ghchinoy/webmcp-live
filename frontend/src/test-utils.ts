@@ -16,7 +16,12 @@
 
 import { Board } from './board';
 import { FfmpegRunner } from './ffmpeg';
-import type { ModelContextLike, RegisteredTool, Tool } from './registry';
+import type {
+  ModelContextLike,
+  RegisteredTool,
+  Tool,
+  WebmcpNaturalLanguageProperties,
+} from './registry';
 import type { ToolContext } from './tools';
 
 /** A solid PNG with a red left half, for checking crops and flips. */
@@ -65,11 +70,28 @@ export function context(
   };
 }
 
-type Execute = Parameters<ModelContextLike['registerTool']>[0]['execute'];
-type RegisteredAnnotations = NonNullable<
-  Parameters<ModelContextLike['registerTool']>[0]['annotations']
->;
-interface FakeTool {
+type RegisterInput = Parameters<ModelContextLike['registerTool']>[0];
+type Execute = RegisterInput['execute'];
+type RegisteredAnnotations = NonNullable<RegisterInput['annotations']>;
+
+export interface FakeTool {
+  name: string;
+  title?: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  annotations?: RegisteredAnnotations;
+  naturalLanguageProperties?: {
+    title?: string;
+    description: string;
+    inputSchema?: Record<string, unknown>;
+    outputSchema?: Record<string, unknown>;
+    annotations?: RegisteredAnnotations;
+  };
+  execute: Execute;
+}
+
+interface NormalizedTool {
   name: string;
   title?: string;
   description: string;
@@ -81,8 +103,15 @@ interface FakeTool {
 
 interface StoredTool {
   id: number;
-  tool: FakeTool;
+  tool: NormalizedTool;
   source: Window | null;
+}
+
+export type FakeWebmcpFlavor = 'toolManager' | 'spec' | 'chrome154';
+
+export interface FakeModelContextOptions {
+  /** Simulates webmachinelearning/webmcp#419 (returning parsed JSON objects instead of JSON strings). */
+  returnParsedResult?: boolean;
 }
 
 const specToolIds = new WeakMap<object, { mc: FakeModelContext; id: number }>();
@@ -117,11 +146,10 @@ function normalizeAnnotations(
 }
 
 /**
- * WebIDL-like `Tool` interface object (WebMCP PR #348 + PR #254):
- * non-enumerable prototype getters (`JSON.stringify(t) === "{}"`, `{ ...t }`
- * is `{}`), `source` instead of `window`, nullable `inputSchema`/
- * `outputSchema`/`annotations`, and an opaque internal registration ID checked
- * by `executeTool()`.
+ * WebIDL-like `Tool` interface object for Chrome 159 Origin Trial
+ * (`document.modelContext`, PR #348 + PR #254): non-enumerable prototype
+ * getters, flat metadata, `source`, and opaque internal registration ID
+ * checked by `executeTool()`.
  */
 class FakeSpecTool implements Tool {
   readonly #name: string;
@@ -183,26 +211,93 @@ class FakeSpecTool implements Tool {
 }
 
 /**
- * A fake document.modelContext. `spec` follows the Dec 2026 CG draft (`Tool`
- * interface with prototype getters, `title`, `outputSchema`, `annotations`,
- * `source`, `waitForToolsUntil`, `OperationError` on callback rejection,
- * `TypeError` on non-Object JSON serialization, `toolactivated`/`toolcancel`
- * events); `chrome154` follows what Chrome 154.0.8037.x ships: plain
- * `RegisteredTool` dictionaries with `window`, `inputSchema` as a JSON string,
- * and `executeTool(tool, inputArguments)` taking a DOMString (so an object
- * argument becomes "[object Object]" and fails with "Failed to parse input
- * arguments").
+ * WebIDL-like `Tool` interface object for December 2026 W3C WebMCP CG draft
+ * (`window.toolManager`, PR #416 + PR #420): metadata nested inside
+ * `naturalLanguageProperties`, and execution via `Tool#execute()`.
+ */
+class FakeToolManagerTool implements Tool {
+  readonly #mc: FakeModelContext;
+  readonly #id: number;
+  readonly #name: string;
+  readonly #naturalLanguageProperties: WebmcpNaturalLanguageProperties;
+  readonly #source: Window | null;
+  readonly #origin: string;
+
+  constructor(
+    mc: FakeModelContext,
+    id: number,
+    name: string,
+    naturalLanguageProperties: WebmcpNaturalLanguageProperties,
+    source: Window | null,
+    origin: string,
+  ) {
+    specToolIds.set(this, { mc, id });
+    this.#mc = mc;
+    this.#id = id;
+    this.#name = name;
+    this.#naturalLanguageProperties = naturalLanguageProperties;
+    this.#source = source;
+    this.#origin = origin;
+  }
+
+  get name(): string {
+    return this.#name;
+  }
+  get naturalLanguageProperties(): WebmcpNaturalLanguageProperties {
+    return this.#naturalLanguageProperties;
+  }
+  get source(): Window | null {
+    return this.#source;
+  }
+  get origin(): string {
+    return this.#origin;
+  }
+
+  execute(
+    input?: Record<string, unknown> | string,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown> {
+    return this.#mc.executeById(this.#id, input, options);
+  }
+}
+
+/**
+ * A fake WebMCP surface supporting three browser flavors:
+ * - `toolManager`: Dec 2026 W3C CG draft (`window.toolManager`, PR #416 + #420)
+ *   with `naturalLanguageProperties`, `Tool#execute()`, no `executeTool()`,
+ *   `waitForToolsUntil`, `OperationError`, and `toolactivated`/`toolcancel`.
+ * - `spec`: Chrome 159 Origin Trial (`document.modelContext`) with flat `Tool`
+ *   interface getters, object-typed `inputSchema`, `executeTool()`,
+ *   `OperationError`, and `toolactivated`/`toolcancel`.
+ * - `chrome154`: Chrome 154 (`#enable-webmcp-testing`) plain `RegisteredTool`
+ *   dictionaries with `window`, JSON-string `inputSchema`, and DOMString
+ *   `executeTool(tool, inputArguments)`.
  */
 export class FakeModelContext extends EventTarget implements ModelContextLike {
-  readonly flavor: 'spec' | 'chrome154';
+  readonly flavor: FakeWebmcpFlavor;
+  private readonly returnParsedResult: boolean;
   private nextId = 1;
   private entries = new Map<number, StoredTool>();
   private pendingReadinessCount = 0;
   executeCalls: unknown[] = [];
 
-  constructor(flavor: 'spec' | 'chrome154' = 'spec') {
+  executeTool?: (
+    tool: RegisteredTool,
+    input?: Record<string, unknown> | string,
+    options?: { signal?: AbortSignal },
+  ) => Promise<unknown>;
+
+  constructor(
+    flavor: FakeWebmcpFlavor = 'spec',
+    options: FakeModelContextOptions = {},
+  ) {
     super();
     this.flavor = flavor;
+    this.returnParsedResult = Boolean(options.returnParsedResult);
+    if (flavor !== 'toolManager') {
+      this.executeTool = (tool, input, opts) =>
+        this.runExecuteTool(tool, input, opts);
+    }
   }
 
   get toolsReady(): boolean {
@@ -223,32 +318,66 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
   /** Simulates a tool registered by another same-origin frame or detached doc. */
   addForeignTool(tool: FakeTool, source: Window | null): void {
     const id = this.nextId++;
-    this.entries.set(id, { id, tool, source });
+    this.entries.set(id, {
+      id,
+      tool: this.normalizeToolInput(tool, false),
+      source,
+    });
+  }
+
+  private normalizeToolInput(tool: FakeTool, strict: boolean): NormalizedTool {
+    const nlp = tool.naturalLanguageProperties;
+    if (strict && this.flavor === 'toolManager' && !nlp) {
+      throw new TypeError(
+        "Failed to execute 'registerTool' on 'ToolManager': naturalLanguageProperties is required.",
+      );
+    }
+    const description = nlp?.description ?? tool.description ?? '';
+    return {
+      name: tool.name,
+      title: nlp?.title ?? tool.title,
+      description,
+      inputSchema: nlp ? nlp.inputSchema : tool.inputSchema,
+      outputSchema: nlp ? nlp.outputSchema : tool.outputSchema,
+      annotations: nlp ? nlp.annotations : tool.annotations,
+      execute: tool.execute,
+    };
   }
 
   async registerTool(
     tool: FakeTool,
     options?: { signal?: AbortSignal; exposedTo?: string[] },
   ) {
+    const normalized = this.normalizeToolInput(tool, true);
     for (const entry of this.entries.values()) {
-      if (entry.source === window && entry.tool.name === tool.name) {
+      if (entry.source === window && entry.tool.name === normalized.name) {
         throw new DOMException('duplicate', 'InvalidStateError');
       }
     }
-    if (tool.inputSchema !== undefined) {
-      if (tool.inputSchema === null || typeof tool.inputSchema !== 'object') {
+    if (normalized.inputSchema !== undefined) {
+      if (
+        normalized.inputSchema === null ||
+        typeof normalized.inputSchema !== 'object'
+      ) {
         throw new TypeError('inputSchema must be an object');
       }
-      if (this.flavor === 'spec') serializeJsonObject(tool.inputSchema);
+      if (this.flavor !== 'chrome154') {
+        serializeJsonObject(normalized.inputSchema);
+      }
     }
-    if (tool.outputSchema !== undefined) {
-      if (tool.outputSchema === null || typeof tool.outputSchema !== 'object') {
+    if (normalized.outputSchema !== undefined) {
+      if (
+        normalized.outputSchema === null ||
+        typeof normalized.outputSchema !== 'object'
+      ) {
         throw new TypeError('outputSchema must be an object');
       }
-      if (this.flavor === 'spec') serializeJsonObject(tool.outputSchema);
+      if (this.flavor !== 'chrome154') {
+        serializeJsonObject(normalized.outputSchema);
+      }
     }
     const id = this.nextId++;
-    this.entries.set(id, { id, tool, source: window });
+    this.entries.set(id, { id, tool: normalized, source: window });
     options?.signal?.addEventListener('abort', () => {
       this.entries.delete(id);
       this.dispatchEvent(new Event('toolchange'));
@@ -260,6 +389,35 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
     const sorted = [...this.entries.values()].sort((a, b) =>
       a.tool.name < b.tool.name ? -1 : a.tool.name > b.tool.name ? 1 : 0,
     );
+    if (this.flavor === 'toolManager') {
+      return sorted.map(
+        ({ id, tool, source }) =>
+          new FakeToolManagerTool(
+            this,
+            id,
+            tool.name,
+            {
+              title: tool.title ?? '',
+              description: tool.description,
+              inputSchema:
+                tool.inputSchema === undefined
+                  ? null
+                  : (JSON.parse(
+                      serializeJsonObject(tool.inputSchema),
+                    ) as Record<string, unknown>),
+              outputSchema:
+                tool.outputSchema === undefined
+                  ? null
+                  : (JSON.parse(
+                      serializeJsonObject(tool.outputSchema),
+                    ) as Record<string, unknown>),
+              annotations: normalizeAnnotations(tool.annotations),
+            },
+            source,
+            location.origin,
+          ),
+      );
+    }
     if (this.flavor === 'spec') {
       return sorted.map(
         ({ id, tool, source }) =>
@@ -299,11 +457,35 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
     }));
   }
 
-  async executeTool(
+  /** Called by FakeToolManagerTool#execute() (PR #420). */
+  async executeById(
+    id: number,
+    input?: Record<string, unknown> | string,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown> {
+    this.executeCalls.push(input);
+    const inputObject = input === undefined ? {} : input;
+    if (typeof inputObject !== 'object' || inputObject === null) {
+      throw new TypeError(
+        "Failed to execute 'execute' on 'Tool': parameter 1 is not of type 'object'.",
+      );
+    }
+    const json = serializeJsonObject(inputObject);
+    const entry = this.entries.get(id);
+    if (!entry) {
+      throw new DOMException('Tool not found', 'NotFoundError');
+    }
+    if (entry.source === null) {
+      throw new DOMException('Document is not active', 'InvalidStateError');
+    }
+    return this.runStoredEntry(entry, json, options);
+  }
+
+  private async runExecuteTool(
     tool: RegisteredTool,
     input?: Record<string, unknown> | string,
     options?: { signal?: AbortSignal },
-  ): Promise<string | null> {
+  ): Promise<unknown> {
     this.executeCalls.push(input);
     let entry: StoredTool | undefined;
     let json: string;
@@ -337,6 +519,14 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
         throw new DOMException('Document is not active', 'InvalidStateError');
       }
     }
+    return this.runStoredEntry(entry, json, options);
+  }
+
+  private async runStoredEntry(
+    entry: StoredTool,
+    json: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown> {
     let args: unknown;
     try {
       args = JSON.parse(json);
@@ -352,12 +542,13 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
     }
     const localController = new AbortController();
     const toolName = entry.tool.name;
+    const isSpecLike = this.flavor !== 'chrome154';
     let onAbort: (() => void) | undefined;
     const cancelPromise = callerSignal
       ? new Promise<never>((_resolve, reject) => {
           onAbort = () => {
             localController.abort(callerSignal.reason);
-            if (this.flavor === 'spec') {
+            if (isSpecLike) {
               const ev = Object.assign(new Event('toolcancel'), { toolName });
               this.dispatchEvent(ev);
             }
@@ -369,13 +560,13 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
         })
       : null;
 
-    const runPromise = (async (): Promise<string> => {
+    const runPromise = (async (): Promise<unknown> => {
       let value: unknown;
       try {
         const p = entry.tool.execute(args as Record<string, unknown>, {
           signal: localController.signal,
         });
-        if (this.flavor === 'spec') {
+        if (isSpecLike) {
           const ev = Object.assign(new Event('toolactivated'), { toolName });
           this.dispatchEvent(ev);
         }
@@ -383,7 +574,7 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
       } catch {
         throw new DOMException(
           '',
-          this.flavor === 'spec' ? 'OperationError' : 'UnknownError',
+          isSpecLike ? 'OperationError' : 'UnknownError',
         );
       }
       try {
@@ -391,11 +582,13 @@ export class FakeModelContext extends EventTarget implements ModelContextLike {
         if (serialized === undefined) {
           throw new TypeError('Unserializable result');
         }
-        return serialized;
+        return this.returnParsedResult
+          ? (JSON.parse(serialized) as unknown)
+          : serialized;
       } catch {
         throw new DOMException(
           '',
-          this.flavor === 'spec' ? 'OperationError' : 'UnknownError',
+          isSpecLike ? 'OperationError' : 'UnknownError',
         );
       }
     })();
