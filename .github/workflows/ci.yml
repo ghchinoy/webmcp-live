@@ -60,11 +60,11 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
-      - name: Install Chromium for Vitest
-        run: npx playwright install --with-deps chromium
       - name: Lint (tsc & prettier)
         run: npm run lint
       - name: Unit & accessibility tests
+        env:
+          CHROMIUM_PATH: /usr/bin/google-chrome
         run: npm test
       - name: Production build & Brotli/Gzip pre-compression
         run: npm run build && npm run precompress
