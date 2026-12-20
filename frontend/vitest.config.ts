@@ -36,10 +36,16 @@ export default defineConfig({
   test: {
     include: ['src/**/*.test.ts'],
     testTimeout: 60000,
+    fileParallelism: !process.env.CI,
     browser: {
       enabled: true,
       headless: true,
-      provider: playwright({ launchOptions: { executablePath } }),
+      provider: playwright({
+        launchOptions: {
+          executablePath,
+          args: ['--disable-dev-shm-usage'],
+        },
+      }),
       instances: [{ browser: 'chromium' }],
     },
   },
