@@ -15,7 +15,7 @@
  */
 
 import axe from 'axe-core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderMarkdown, slug } from '../markdown-render';
 import './about-view';
 import type { WebmcpAbout } from './about-view';
@@ -308,9 +308,9 @@ describe('Luminous 0.15–0.19 patterns in webmcp-lab', () => {
   it('unregisters tools when webmcp-lab is disconnected from the DOM', async () => {
     const el = document.createElement('webmcp-lab') as WebmcpLab;
     document.body.append(el);
-    await new Promise((r) => setTimeout(r, 30));
-    await el.updateComplete;
-    expect((await el.host.list()).length).toBeGreaterThan(0);
+    await vi.waitFor(async () => {
+      expect((await el.host.list()).length).toBeGreaterThan(0);
+    });
 
     el.remove();
     expect(await el.host.list()).toEqual([]);
