@@ -516,6 +516,177 @@ func TestRequestLogger_TraceAndIP(t *testing.T) {
 	}
 }
 
+func TestRequestLogger_TraceValidation(t *testing.T) {
+	t.Run("normalizes_uppercase_hex_with_project", func(t *testing.T) {
+		t.Setenv("CLOUD_TRACE_PROJECT", "demo-proj")
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+		defer slog.SetDefault(prev)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/telemetry", nil)
+		req.Header.Set("X-Cloud-Trace-Context", "105445AA7843BC8BF206B12000100000/1;o=1")
+		requestLogger(req).Info("test event")
+
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		wantTrace := "projects/demo-proj/traces/105445aa7843bc8bf206b12000100000"
+		if entry["logging.googleapis.com/trace"] != wantTrace {
+			t.Errorf("trace = %v, want %q", entry["logging.googleapis.com/trace"], wantTrace)
+		}
+		if _, exists := entry["traceId"]; exists {
+			t.Errorf("unexpected traceId when project is set: %v", entry["traceId"])
+		}
+	})
+
+	t.Run("normalizes_uppercase_hex_without_project", func(t *testing.T) {
+		t.Setenv("CLOUD_TRACE_PROJECT", "")
+		t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+		defer slog.SetDefault(prev)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/telemetry", nil)
+		req.Header.Set("X-Cloud-Trace-Context", "ABCDEF0123456789ABCDEF0123456789/1;o=1")
+		requestLogger(req).Info("test event")
+
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		wantID := "abcdef0123456789abcdef0123456789"
+		if entry["traceId"] != wantID {
+			t.Errorf("traceId = %v, want %q", entry["traceId"], wantID)
+		}
+		if _, exists := entry["logging.googleapis.com/trace"]; exists {
+			t.Errorf("unexpected logging.googleapis.com/trace without project: %v", entry["logging.googleapis.com/trace"])
+		}
+	})
+
+	invalidCases := []struct {
+		name   string
+		header string
+	}{
+		{name: "empty", header: ""},
+		{name: "whitespace", header: "   "},
+		{name: "non_hex", header: "inert-trace-marker-not-hex/1;o=1"},
+		{name: "non_hex_32_chars", header: "105445aa7843bc8bf206b1200010000g/1;o=1"},
+		{name: "all_zeros", header: "00000000000000000000000000000000/1;o=1"},
+		{name: "too_short", header: "105445aa7843bc8bf206b1200010000/1;o=1"},
+		{name: "too_long", header: "105445aa7843bc8bf206b12000100000a/1;o=1"},
+		{name: "oversized", header: strings.Repeat("a", 4096) + "/1;o=1"},
+		{name: "path_traversal", header: "../other-proj/traces/105445aa7843bc8bf206b12000100000"},
+	}
+
+	for _, withProject := range []bool{true, false} {
+		for _, tc := range invalidCases {
+			name := tc.name
+			if withProject {
+				name += "_with_project"
+			} else {
+				name += "_without_project"
+			}
+			t.Run(name, func(t *testing.T) {
+				if withProject {
+					t.Setenv("CLOUD_TRACE_PROJECT", "demo-proj")
+				} else {
+					t.Setenv("CLOUD_TRACE_PROJECT", "")
+					t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+				}
+				var buf bytes.Buffer
+				prev := slog.Default()
+				slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+				defer slog.SetDefault(prev)
+
+				req := httptest.NewRequest(http.MethodGet, "/api/telemetry", nil)
+				if tc.header != "" {
+					req.Header.Set("X-Cloud-Trace-Context", tc.header)
+				}
+				requestLogger(req).Info("test event")
+
+				var entry map[string]any
+				if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+					t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+				}
+				if v, exists := entry["logging.googleapis.com/trace"]; exists {
+					t.Errorf("expected no logging.googleapis.com/trace for %q, got %v", tc.header, v)
+				}
+				if v, exists := entry["traceId"]; exists {
+					t.Errorf("expected no traceId for %q, got %v", tc.header, v)
+				}
+			})
+		}
+	}
+}
+
+func TestClientIP(t *testing.T) {
+	cases := []struct {
+		name       string
+		xff        string
+		remoteAddr string
+		want       string
+	}{
+		{
+			name:       "valid_ipv4_xff",
+			xff:        "198.51.100.7, 35.191.0.1",
+			remoteAddr: "127.0.0.1:54321",
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "valid_ipv6_xff_normalized",
+			xff:        "2001:0db8::0001, 35.191.0.1",
+			remoteAddr: "127.0.0.1:54321",
+			want:       "2001:db8::1",
+		},
+		{
+			name:       "non_ip_xff_falls_back_to_remote_addr",
+			xff:        "inert-ip-marker, 198.51.100.1",
+			remoteAddr: "127.0.0.1:54321",
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "non_ip_xff_falls_back_to_ipv6_remote_addr",
+			xff:        "not-an-ip",
+			remoteAddr: "[2001:0db8::0002]:443",
+			want:       "2001:db8::2",
+		},
+		{
+			name:       "bare_remote_addr_without_port",
+			xff:        "",
+			remoteAddr: "192.0.2.9",
+			want:       "192.0.2.9",
+		},
+		{
+			name:       "invalid_xff_and_invalid_remote_addr_returns_unknown",
+			xff:        "inert-ip-marker",
+			remoteAddr: "not-a-valid-ip:1234",
+			want:       "unknown",
+		},
+		{
+			name:       "empty_xff_and_empty_remote_addr_returns_unknown",
+			xff:        "",
+			remoteAddr: "",
+			want:       "unknown",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/telemetry", nil)
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			req.RemoteAddr = tc.remoteAddr
+			if got := clientIP(req); got != tc.want {
+				t.Errorf("clientIP() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestToolTelemetry(t *testing.T) {
 	var buf bytes.Buffer
 	prev := slog.Default()
@@ -565,6 +736,37 @@ func TestToolTelemetry(t *testing.T) {
 		h.ServeHTTP(w, req)
 		if w.Code != http.StatusForbidden {
 			t.Errorf("status = %d, want 403", w.Code)
+		}
+	})
+
+	t.Run("sanitizes_malformed_trace_and_forwarded_for_headers", func(t *testing.T) {
+		t.Setenv("CLOUD_TRACE_PROJECT", "test-proj")
+		buf.Reset()
+		req := httptest.NewRequest(http.MethodPost, "http://example.test/api/telemetry", strings.NewReader(`{"tool":"list_assets","caller":"app","ok":true,"ms":1}`))
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("Origin", "http://example.test")
+		req.Header.Set("X-Cloud-Trace-Context", "inert-trace-marker-not-hex/1;o=1")
+		req.Header.Set("X-Forwarded-For", "inert-ip-marker, 198.51.100.1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204 (%s)", w.Code, w.Body.String())
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		if entry["event"] != "page_tool_invoked" {
+			t.Errorf("event = %v, want page_tool_invoked", entry["event"])
+		}
+		if entry["remoteIP"] != "127.0.0.1" {
+			t.Errorf("remoteIP = %v, want 127.0.0.1", entry["remoteIP"])
+		}
+		if v, exists := entry["logging.googleapis.com/trace"]; exists {
+			t.Errorf("unexpected logging.googleapis.com/trace: %v", v)
+		}
+		if v, exists := entry["traceId"]; exists {
+			t.Errorf("unexpected traceId: %v", v)
 		}
 	})
 
