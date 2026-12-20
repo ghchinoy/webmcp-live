@@ -29,6 +29,7 @@ export interface FfmpegJob {
   args: string[];
   output: string;
   mimeType: string;
+  size?: Size;
 }
 
 export type ImageFormat = 'png' | 'jpeg' | 'webp';
@@ -446,5 +447,5 @@ export function animationJob(
     mimeType = 'image/webp';
   }
   args.push('-y', output);
-  return { inputs, args, output, mimeType };
+  return { inputs, args, output, mimeType, size: { width, height } };
 }

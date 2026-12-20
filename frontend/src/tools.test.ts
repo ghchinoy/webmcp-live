@@ -118,18 +118,40 @@ describe('tools (real ffmpeg.wasm)', () => {
     expect(gif.result).toMatchObject({
       mime_type: 'image/gif',
       kind: 'animation',
+      width: 128,
+      height: 128,
     });
     expect(gif.asset!.blob.size).toBeGreaterThan(100);
-    const mp4 = await tool('make_animation').execute(
+    const rectGif = await tool('make_animation').execute(
       {
         asset_ids: [a.id, b.id],
-        format: 'mp4',
-        width: 128,
+        width: 161,
+        height: 129,
         seconds_per_frame: 0.2,
       },
       ctx,
     );
-    expect(mp4.result.mime_type).toBe('video/mp4');
+    expect(rectGif.result).toMatchObject({
+      mime_type: 'image/gif',
+      kind: 'animation',
+      width: 162,
+      height: 130,
+    });
+    const mp4 = await tool('make_animation').execute(
+      {
+        asset_ids: [a.id, b.id],
+        format: 'mp4',
+        width: 160,
+        height: 128,
+        seconds_per_frame: 0.2,
+      },
+      ctx,
+    );
+    expect(mp4.result).toMatchObject({
+      mime_type: 'video/mp4',
+      width: 160,
+      height: 128,
+    });
     const head = new Uint8Array(
       await mp4.asset!.blob.slice(4, 8).arrayBuffer(),
     );
@@ -352,6 +374,17 @@ describe('tools (real ffmpeg.wasm)', () => {
     expect((calls[4].body.images as string[])[0]).toMatch(
       /^data:image\/png;base64,/,
     );
+
+    // Undocumented asset_id is ignored by generate_image; only reference_asset_ids applies.
+    const ignoredAssetId = await tool('generate_image').execute(
+      {
+        prompt: 'without refs',
+        asset_id: String(gen.result.asset_id),
+      },
+      context(board, fakeFetch),
+    );
+    expect(ignoredAssetId.result.parents).toEqual([]);
+    expect(calls[5].body.images).toBeUndefined();
   });
 
   it('uploads images to the board via upload_image', async () => {
@@ -504,5 +537,28 @@ describe('WebMCP tool schema hygiene', () => {
         ).not.toMatch(/nano banana/i);
       }
     }
+  });
+
+  it('declares combine_images.cell_size and make_animation.height with handler bounds', () => {
+    const combineProps = (tool('combine_images').inputSchema.properties ??
+      {}) as Record<string, Record<string, unknown>>;
+    expect(combineProps.cell_size).toMatchObject({
+      type: 'integer',
+      minimum: 128,
+      maximum: 1536,
+    });
+    expect(String(combineProps.cell_size.description)).toContain('768');
+
+    const animProps = (tool('make_animation').inputSchema.properties ??
+      {}) as Record<string, Record<string, unknown>>;
+    expect(animProps.height).toMatchObject({
+      type: 'integer',
+      minimum: 128,
+      maximum: 1280,
+    });
+
+    const genProps = (tool('generate_image').inputSchema.properties ??
+      {}) as Record<string, Record<string, unknown>>;
+    expect(genProps.asset_id).toBeUndefined();
   });
 });

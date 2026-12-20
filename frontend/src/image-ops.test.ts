@@ -96,8 +96,21 @@ describe('image-ops', () => {
     });
     expect(a.output).toBe('out.mp4');
     expect(a.args).toContain('libx264');
-    expect(animationJob(['image/png', 'image/png'], {}).mimeType).toBe(
-      'image/gif',
-    );
+    expect(a.size).toEqual({ width: 512, height: 512 });
+
+    const square = animationJob(['image/png', 'image/png'], { width: 255 });
+    expect(square.mimeType).toBe('image/gif');
+    expect(square.size).toEqual({ width: 256, height: 256 });
+    expect(square.args.join(' ')).toContain('scale=256:256');
+    expect(square.args.join(' ')).toContain('pad=256:256');
+
+    const rect = animationJob(['image/png', 'image/png'], {
+      format: 'mp4',
+      width: 321,
+      height: 241,
+    });
+    expect(rect.size).toEqual({ width: 322, height: 242 });
+    expect(rect.args.join(' ')).toContain('scale=322:242');
+    expect(rect.args.join(' ')).toContain('pad=322:242');
   });
 });
