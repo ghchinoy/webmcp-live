@@ -21,6 +21,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ghchinoy/livebridge"
@@ -33,7 +34,17 @@ const (
 	defaultMaxSessionsPerIP    = 2
 )
 
-var originPolicy = livebridge.NewOriginPolicyFromEnv()
+var (
+	originPolicy     = livebridge.NewOriginPolicyFromEnv()
+	trustedProxyHops atomic.Int64
+)
+
+func setTrustedProxyHops(hops int) {
+	if hops < 0 {
+		hops = 0
+	}
+	trustedProxyHops.Store(int64(hops))
+}
 
 // allowOrigin accepts same-origin requests, requests without a cross-site
 // Sec-Fetch-Site header, ALLOWED_ORIGINS entries, and loopback pages talking to
@@ -57,21 +68,44 @@ func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// clientIP extracts the caller IP, preferring the first valid IP entry in
-// X-Forwarded-For (set by Cloud Run / Google Frontend) and falling back to
-// RemoteAddr, or "unknown" if neither yields a valid IP address.
+// clientIP extracts the caller IP. When TRUSTED_PROXY_HOPS is 0 (the default),
+// X-Forwarded-For is ignored and the parsed IP from r.RemoteAddr is returned.
+// When TRUSTED_PROXY_HOPS is N > 0, all X-Forwarded-For header values are split
+// on commas, trimmed, and the N-th entry from the right is validated with
+// net.ParseIP; invalid or insufficient entries fall back to r.RemoteAddr, or
+// "unknown" if neither yields a valid IP address.
 func clientIP(r *http.Request) string {
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
-			return ip.String()
+	return clientIPWithHops(r, int(trustedProxyHops.Load()))
+}
+
+func clientIPWithHops(r *http.Request, hops int) string {
+	if hops > 0 {
+		var parts []string
+		for _, hdr := range r.Header.Values("X-Forwarded-For") {
+			for _, part := range strings.Split(hdr, ",") {
+				parts = append(parts, strings.TrimSpace(part))
+			}
+		}
+		if len(parts) >= hops {
+			candidate := parts[len(parts)-hops]
+			if ip := net.ParseIP(candidate); ip != nil {
+				return ip.String()
+			}
 		}
 	}
-	remote := strings.TrimSpace(r.RemoteAddr)
-	if host, _, err := net.SplitHostPort(remote); err == nil {
-		remote = host
+	return remoteAddrIP(r.RemoteAddr)
+}
+
+func remoteAddrIP(remoteAddr string) string {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return "unknown"
 	}
-	if ip := net.ParseIP(remote); ip != nil {
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil && h != "" {
+		host = strings.TrimSpace(h)
+	}
+	if ip := net.ParseIP(host); ip != nil {
 		return ip.String()
 	}
 	return "unknown"
