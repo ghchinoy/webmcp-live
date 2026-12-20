@@ -3,7 +3,7 @@
 > **TL;DR**
 >
 > - **WebMCP lets a web page offer tools to AI agents.** Each tool has a name, a description, a JSON Schema for its input, and a JavaScript `execute` function.
-> - The page registers tools on **`document.modelContext`**. Agents find them with `getTools()` and run them with `executeTool()`.
+> - In the December 2026 W3C WebMCP spec (PR #416 + PR #420), the page registers tools on **`window.toolManager`** (with `naturalLanguageProperties`), agents discover them via **`document.modelContext.getTools()`**, and invoke them with **`tool.execute()`**. Chrome 154–159 Origin Trial ships the earlier single-surface API on **`document.modelContext`** (`registerTool`, `getTools`, `executeTool`).
 > - **The tools run inside the open tab**, with the user's session, state and UI. The agent never scrapes the page or clicks buttons.
 > - Think of it as **Approved Tools where the server is the web app**. The browser provides the protocol, so the page isn't at all an MCP server.
 > - It is new: a W3C Community Group draft, shipping in Chrome 154 behind a flag or an Origin Trial. **Design for "WebMCP may not be there"** and keep a fallback.
@@ -43,11 +43,14 @@ same validation, permissions and UI updates as a human click.
 Let's look at a web application capability that this web app exposes, as a tool:
 
 ```js
-// 1. The page registers a tool.
-await document.modelContext.registerTool({
-  name: 'crop_image',
-  title: 'Crop image',
-  description: 'Crop an image to a centred aspect ratio.',
+// 1. The page registers a tool (W3C WebMCP PR #416: window.toolManager + naturalLanguageProperties).
+//    On Chrome 154–159 Origin Trial, registerTool() lives on document.modelContext with flat name/title/description.
+await window.toolManager.registerTool({
+  naturalLanguageProperties: {
+    name: 'crop_image',
+    title: 'Crop image',
+    description: 'Crop an image to a centred aspect ratio.',
+  },
   inputSchema: {
     type: 'object',
     properties: {
@@ -66,25 +69,32 @@ await document.modelContext.registerTool({
 // 2. An agent discovers the tools...
 const tools = await document.modelContext.getTools();
 
-// 3. ...and calls one. The result comes back as a JSON string.
-const json = await document.modelContext.executeTool(tool, { aspect_ratio: '16:9' });
+// 3. ...and calls one (PR #420: Tool#execute(); Chrome 154–159: document.modelContext.executeTool(tool, ...)).
+const json = await tool.execute({ aspect_ratio: '16:9' });
 ```
 
 A few more parts:
 
-- **`toolchange`** fires when tools are added or removed. Aborting the `signal`
-  passed to `registerTool` unregisters the tool.
+- **`toolchange`** fires on `document.modelContext` when tools are added or
+  removed. Aborting the `signal` passed to `registerTool` unregisters the tool.
+- **`toolactivated` and `toolcancel`** fire when an agent invokes or cancels a
+  tool—on `window.toolManager` in PR #416+ browsers, and on
+  `document.modelContext` in Chrome 159 Origin Trial.
 - **`waitForToolsUntil(promise)`** lets a page that registers tools
   asynchronously (for example, after opening IndexedDB or fetching config) tell
-  browser agents to wait until the promise settles before reading the tool list.
-- **Metadata & schemas:** `title` provides a localized label for browser agent
-  UIs, and optional `outputSchema` describes the expected JSON result shape.
+  browser agents to wait until the promise settles before reading the tool list
+  (on `window.toolManager` in PR #416+, falling back to `document.modelContext`
+  on legacy surfaces).
+- **Metadata & schemas:** `naturalLanguageProperties` groups `name`,
+  human-readable `title`, and `description` on `window.toolManager` (flat fields
+  on legacy `document.modelContext`), and optional `outputSchema` describes the
+  expected JSON result shape.
 - **Annotations** are hints for the agent and the browser: `readOnlyHint`,
   `consequentialHint` (for example, it books a flight or sends money),
   `untrustedContentHint` (the output contains third-party content), and
   `debugging` (for developer tooling rather than end-user interactions).
 - **Cancellation:** `execute` receives an `AbortSignal`. An agent can cancel a
-  call by passing its own signal to `executeTool`.
+  call by passing its own signal to `tool.execute()` (or `executeTool()`).
 - **Scope:** tools are same-origin by default (`exposedTo: []`). `exposedTo` /
   `fromOrigins` allow selected cross-origin frames. The `tools` permissions
   policy can turn WebMCP off for a frame.
@@ -98,15 +108,16 @@ A few more parts:
   conversation. It only gets tool calls.
 - **B. An in-page agent** is JavaScript that you (or a widget vendor) put on
   the page. It reads `getTools()`, sends the tool list to a model as function
-  declarations, and turns the model's function calls into `executeTool()`.
+  declarations, and turns the model's function calls into `tool.execute()` (or
+  `executeTool()` on Chrome 154–159).
   You control the model, the prompt and the UX. This app is this kind.
 
 The same registered tools serve both. This app tags every run in its Tool calls
 log: Gemini Live calls are untagged, its own UI shows _app UI_, and anything
-arriving through `document.modelContext` from outside (Chrome's agent,
-DevTools, an extension, the console) shows **other agent**. **Register once,
-and any agent can use them:** your own agent today, the browser's agent
-tomorrow, and assistive technology later.
+arriving through WebMCP from outside (Chrome's agent, DevTools, an extension,
+the console) shows **other agent**, alongside `toolactivated` and `toolcancel`
+lifecycle events. **Register once, and any agent can use them:** your own agent
+today, the browser's agent tomorrow, and assistive technology later.
 
 ## 4. This app: the WebMCP path vs. the in-app registry
 
@@ -119,17 +130,17 @@ back as a `FunctionResponse`.
 
 ![WebMCP × Gemini Live studio architecture and tool loop](webmcp-architecture-light.webp)
 
-The page uses one of two paths. The **badge in the header** shows which one:
+The page uses whichever WebMCP surface the browser provides, or falls back cleanly. The **badge in the header** shows which one:
 
-|                                        | **WebMCP path** (badge: _WebMCP: document.modelContext_)                                    | **In-app registry** (badge: _WebMCP: in-app registry_) |
-| -------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| When                                   | Chrome 154+ with `#enable-webmcp-testing`, or on an origin with a WebMCP Origin Trial token | Any other browser, or Chrome without the flag/token    |
-| Registration                           | `document.modelContext.registerTool`                                                        | A `Map` inside the page                                |
-| Discovery / calls                      | `getTools()` / `executeTool()`, exactly like a third-party agent                            | Direct function calls                                  |
-| Visible to the browser's agent         | **Yes**                                                                                     | No                                                     |
-| `toolchange`                           | From the browser                                                                            | Emitted by the app                                     |
-| Version quirks handled                 | Yes (see §7)                                                                                | n/a                                                    |
-| Tool code, results, Live bridge, voice | Same                                                                                        | Same                                                   |
+|                                        | **Split WebMCP** (badge: _WebMCP: window.toolManager_) | **Legacy WebMCP** (badge: _WebMCP: document.modelContext_)                                  | **In-app registry** (badge: _WebMCP unavailable: in-app registry_) |
+| -------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| When                                   | Browsers shipping W3C WebMCP PR #416 / PR #420         | Chrome 154–159 with `#enable-webmcp-testing`, or an origin with a WebMCP Origin Trial token | Any other browser, or Chrome without the flag/token                |
+| Registration                           | `window.toolManager.registerTool` (`naturalLanguageProperties`) | `document.modelContext.registerTool` (flat metadata)                                        | A `Map` inside the page                                            |
+| Discovery / calls                      | `document.modelContext.getTools()` / `tool.execute()`  | `document.modelContext.getTools()` / `executeTool()`                                        | Direct function calls                                              |
+| Visible to the browser's agent         | **Yes**                                                | **Yes**                                                                                     | No                                                                 |
+| Lifecycle events                       | `toolchange` on `modelContext`; `toolactivated` / `toolcancel` on `toolManager` | `toolchange`, `toolactivated`, `toolcancel` on `document.modelContext`                      | `change` emitted by the app                                        |
+| Version quirks handled                 | Yes (see §7)                                           | Yes (see §7)                                                                                | n/a                                                                |
+| Tool code, results, Live bridge, voice | Same                                                   | Same                                                                                        | Same                                                               |
 
 The fallback is deliberate. Everything works without WebMCP, and the WebMCP
 path proves the tools work through the real browser API that other agents
@@ -142,12 +153,26 @@ Every pattern below came out of building and testing this app.
 ### 5.1 Detect, register, fall back
 
 ```ts
+const tm = (window as any).toolManager;
 const mc = (document as any).modelContext;
-const hasWebMCP = !!mc && typeof mc.registerTool === 'function';
+const hasSplit = !!tm && typeof tm.registerTool === 'function' && !!mc && typeof mc.getTools === 'function';
+const hasLegacy = !hasSplit && !!mc && typeof mc.registerTool === 'function' && typeof mc.executeTool === 'function';
 
 for (const tool of TOOLS) {
-  if (hasWebMCP) await mc.registerTool(tool, { signal: tool.unregister.signal });
-  else fallbackRegistry.set(tool.name, tool);
+  if (hasSplit) {
+    await tm.registerTool(
+      {
+        naturalLanguageProperties: { name: tool.name, title: tool.title, description: tool.description },
+        inputSchema: tool.inputSchema,
+        execute: tool.execute,
+      },
+      { signal: tool.unregister.signal },
+    );
+  } else if (hasLegacy) {
+    await mc.registerTool(tool, { signal: tool.unregister.signal });
+  } else {
+    fallbackRegistry.set(tool.name, tool);
+  }
 }
 ```
 
@@ -253,14 +278,14 @@ functionality likely already exists via the website's UI".
 
 ### What the browser enforces (spec §4)
 
-- **Secure contexts only:** `document.modelContext` exists only on HTTPS.
+- **Secure contexts only:** `window.toolManager` and `document.modelContext` exist only on HTTPS.
 - **Permissions policy `tools`** (§4.5, default `'self'`). Send
   `Permissions-Policy: tools=()` on pages that should have no tools, or
   `tools=(self)` to keep cross-origin frames out (§6.4.1).
 - **Same-origin by default:** `getTools()` only sees same-origin documents in
   the tab. Cross-origin frames need `exposedTo` (owner) plus `fromOrigins`
   (caller).
-- **Same tab only:** `executeTool()` can't reach another tab or window.
+- **Same tab only:** `tool.execute()` / `executeTool()` can't reach another tab or window.
 - **No outside access:** there is no endpoint. The browser's own agent reads
   tools through an internal channel and runs them in the page.
 
@@ -304,18 +329,18 @@ undo stays as the backstop.
 
 ## 7. Implementations (December 2026)
 
-|                                 | Chrome 154 (`154.0.8037.x`)                                                     | CG draft (Dec 2026 head)                                                                                                                              |
-| ------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| How to enable                   | `chrome://flags/#enable-webmcp-testing`, or an Origin Trial token on the origin | Spec head (rolling out across browsers)                                                                                                               |
-| `registerTool({ inputSchema })` | object                                                                          | object (+ `title`, `outputSchema`, `annotations.debugging`; throws `TypeError` if `toJSON()` yields a non-object)                                     |
-| Async readiness                 | not available                                                                   | `waitForToolsUntil(promise)` signals pending async tool registration                                                                                  |
-| `getTools()` items              | `RegisteredTool` dictionary (`window`, plain own properties)                    | `Tool` WebIDL interface (`source: WindowProxy?`, prototype getters: `JSON.stringify(t)` is `{}`, `{ ...t }` copies nothing, opaque registration UUID) |
-| `getTools()` → `inputSchema`    | **JSON string** (`undefined` if omitted)                                        | `object?` (**`null`** if omitted)                                                                                                                     |
-| `executeTool(tool, …)`          | `RegisteredTool` + **JSON string** `inputArguments`; rejections → `UnknownError`| genuine `Tool` instance + optional `object` `inputObject`; rejections → `OperationError`, stale handle → `NotFoundError`, unloaded doc → `AbortError` |
-| Events                          | `toolchange`                                                                    | `toolchange`, `toolactivated`, `toolcancel`                                                                                                           |
-| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)          |
+|                                 | Chrome 154 (`154.0.8037.x`)                                                     | Chrome 159 Origin Trial                                                                            | W3C CG draft head (PR #416 + PR #420, Dec 2026)                                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| How to enable                   | `chrome://flags/#enable-webmcp-testing`, or an Origin Trial token on the origin | `Origin-Trial` header (no flags needed) or `#enable-webmcp-testing`                                | Spec head (rolling out across browsers)                                                                                  |
+| Registration surface            | `document.modelContext.registerTool` (flat `name`/`description`)                | `document.modelContext.registerTool` (flat `name`/`title`/`description`, `outputSchema`)           | `window.toolManager.registerTool` with **`naturalLanguageProperties`** (`{ name, title?, description }`)                 |
+| Async readiness                 | not available                                                                   | feature-detected (`document.modelContext.waitForToolsUntil`)                                       | `window.toolManager.waitForToolsUntil(promise)`                                                                          |
+| `getTools()` items              | `RegisteredTool` dictionary (`window`, plain own properties)                    | `Tool` WebIDL interface (`source`, prototype getters, `outputSchema`, `annotations`)               | `Tool` WebIDL interface on `document.modelContext.getTools()` (`source`, prototype getters, **`Tool#execute()`**)        |
+| `getTools()` → `inputSchema`    | **JSON string** (`undefined` if omitted)                                        | `object?` (**`null`** if omitted)                                                                  | `object?` (**`null`** if omitted)                                                                                        |
+| Invocation                      | `mc.executeTool(tool, jsonString)`; rejections → `UnknownError`                 | `mc.executeTool(tool, inputObject)`; rejections → `OperationError`                                 | **`tool.execute(inputObject, { signal })`** (`ModelContext#executeTool` removed in PR #420); rejections → `OperationError` |
+| Events                          | `toolchange` on `document.modelContext`                                         | `toolchange`, `toolactivated`, `toolcancel` on `document.modelContext`                             | `toolchange` on `document.modelContext`; **`toolactivated` & `toolcancel` on `window.toolManager`**                      |
+| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome 159 OT, Edge (OT 150+)                                                                      | Chrome, Edge, Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display                |
 
-A small compatibility shim covers both:
+A small compatibility shim covers all three:
 
 ```ts
 // Check Tool.source (post-PR #348) first, falling back to RegisteredTool.window (Chrome 154).
@@ -328,11 +353,15 @@ const schema =
       : t.inputSchema;
 
 // Pass the live Tool object from getTools() unmodified (never spread/clone it).
+// Prefer Tool#execute() (PR #420) when present, falling back to document.modelContext.executeTool().
+if (typeof t.execute === 'function') {
+  return await t.execute(args, { signal });                              // PR #420
+}
 try {
-  return await mc.executeTool(t, args, { signal });       // spec shape
+  return await mc.executeTool(t, args, { signal });                      // Chrome 159 OT
 } catch (e) {
   if (!/parse input arguments/i.test(String(e))) throw e;
-  return await mc.executeTool(t, JSON.stringify(args), { signal }); // Chrome 154
+  return await mc.executeTool(t, JSON.stringify(args), { signal });      // Chrome 154
 }
 ```
 

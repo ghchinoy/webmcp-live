@@ -37,7 +37,7 @@ import {
   withApiKeyHeader,
 } from './key-store';
 import { type AudioIO, LiveClient, type ToolChangePolicy } from './live-client';
-import { ToolCallEvent, ToolHost } from './registry';
+import { ToolCallEvent, ToolHost, ToolLifecycleEvent } from './registry';
 import { nearestAspect, TOOLS } from './tools';
 
 /**
@@ -302,6 +302,25 @@ export class WebmcpLab extends LitElement {
         !e.result.error,
         e.ms,
       );
+    });
+    this.host.addEventListener('diagnostics', () => this.tick++);
+    this.host.addEventListener('toolactivated', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      this.live.addLog({
+        kind: 'info',
+        name: e.toolName || undefined,
+        text: 'toolactivated',
+      });
+      this.tick++;
+    });
+    this.host.addEventListener('toolcancel', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      this.live.addLog({
+        kind: 'cancel',
+        name: e.toolName || undefined,
+        text: 'toolcancel',
+      });
+      this.tick++;
     });
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('keydown', this.onUndoKey);
@@ -754,7 +773,13 @@ export class WebmcpLab extends LitElement {
           title="How tools are registered and called (opens the explainer)"
           @click=${(e: Event) => this.go(e, '/about#4-this-app-the-webmcp-path-vs-the-in-app-registry')}
         >
-          ${this.host.mode === 'webmcp' ? 'WebMCP: document.modelContext' : 'WebMCP unavailable: in-app registry'}
+          ${
+            this.host.surface === 'toolManager'
+              ? 'WebMCP: window.toolManager'
+              : this.host.surface === 'modelContext'
+                ? 'WebMCP: document.modelContext'
+                : 'WebMCP unavailable: in-app registry'
+          }
         </a>
         <span class="spacer"></span>
         <nav aria-label="Views">
@@ -955,7 +980,7 @@ export class WebmcpLab extends LitElement {
                   .slice(0, 60)
                   .map(
                     (e) =>
-                      html`<li class=${e.kind}><time>${new Date(e.at).toLocaleTimeString()}</time> ${e.name ? html`<b><bdi dir="ltr">${e.name}</bdi></b>` : nothing} ${e.caller ? html`<span class="caller ${e.caller}" title=${e.caller === 'external' ? 'Called through document.modelContext by something other than this app (Chrome agent, DevTools, extension, console)' : "Called from this app's UI (Run a tool by hand, Redo)"}>${e.caller === 'external' ? 'other agent' : 'app UI'}</span>` : nothing} ${e.duplicateOf ? html`<span class="dup" title=${`Same tool and arguments as call ${e.duplicateOf} less than 2 s earlier`}>duplicate</span>` : nothing} <bdi dir="ltr">${e.text}</bdi></li>`,
+                      html`<li class=${e.kind}><time>${new Date(e.at).toLocaleTimeString()}</time> ${e.name ? html`<b><bdi dir="ltr">${e.name}</bdi></b>` : nothing} ${e.caller ? html`<span class="caller ${e.caller}" title=${e.caller === 'external' ? 'Called through WebMCP by something other than this app (Chrome agent, DevTools, extension, console)' : "Called from this app's UI (Run a tool by hand, Redo)"}>${e.caller === 'external' ? 'other agent' : 'app UI'}</span>` : nothing} ${e.duplicateOf ? html`<span class="dup" title=${`Same tool and arguments as call ${e.duplicateOf} less than 2 s earlier`}>duplicate</span>` : nothing} <bdi dir="ltr">${e.text}</bdi></li>`,
                   )}
               </ol>
             </details>
@@ -1054,21 +1079,39 @@ export class WebmcpLab extends LitElement {
 
   private renderDiagnostics() {
     const d = this.host.diagnostics;
+    const tm = (window as unknown as { toolManager?: unknown }).toolManager;
     const mc = (document as unknown as { modelContext?: unknown }).modelContext;
+    const surfaceLabel =
+      this.host.surface === 'toolManager'
+        ? 'split (toolManager + modelContext)'
+        : this.host.surface === 'modelContext'
+          ? 'legacy (document.modelContext)'
+          : 'in-app fallback';
+    const invocationLabel =
+      d.invocationPath ??
+      (this.host.mode === 'webmcp' ? 'no call yet' : 'in-app registry');
     return html`<details>
       <summary><span>WebMCP diagnostics</span>${renderChevron()}</summary>
       <dl class="diag">
+        <dt>Active surface</dt>
+        <dd>${surfaceLabel}</dd>
+        <dt>window.toolManager</dt>
+        <dd>${tm ? 'present' : 'absent'}</dd>
         <dt>document.modelContext</dt>
-        <dd>${mc ? 'present' : 'absent'} (using ${this.host.mode})</dd>
+        <dd>${mc ? 'present' : 'absent'}</dd>
         <dt>Chrome</dt>
         <dd>${/Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? 'n/a'}</dd>
         <dt>getTools() inputSchema type</dt>
         <dd>${d.schemaType || 'not listed yet'}</dd>
-        <dt>executeTool() argument form</dt>
+        <dt>Invocation path</dt>
+        <dd>${invocationLabel}</dd>
+        <dt>${d.invocationPath ? `${d.invocationPath} argument form` : 'Invocation argument form'}</dt>
         <dd>${d.argsForm ?? 'no call yet'}</dd>
         ${d.firstError ? html`<dt>First form rejected</dt><dd>${d.firstError}</dd>` : nothing}
         ${d.dropped.length ? html`<dt>Dropped by the page</dt><dd>${d.dropped.join('; ')}</dd>` : nothing}
         ${d.conflicts.length ? html`<dt>Name conflicts</dt><dd class="bad">${d.conflicts.join('; ')}</dd>` : nothing}
+        <dt>Lifecycle events</dt>
+        <dd>${this.host.mode === 'webmcp' ? `${d.activatedCount} activated, ${d.cancelCount} cancelled${d.lastLifecycleEvent ? ` (last: ${d.lastLifecycleEvent})` : ''}` : 'n/a (in-app registry)'}</dd>
         <dt>Calls from other agents</dt>
         <dd>${this.host.mode === 'webmcp' ? `${this.host.externalCalls}` : 'n/a (in-app registry)'}</dd>
         <dt>ffmpeg.wasm</dt>

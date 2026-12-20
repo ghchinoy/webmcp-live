@@ -303,6 +303,21 @@ Measured on a public BYOK Cloud Run deployment (`webmcp-live-byok`, `us-central1
   - **2026-12-20 update (build-time Brotli pre-compression, `uckl.2`):** Adding build-time `.br`/`.gz` pre-compression (`frontend/scripts/precompress.mjs` in `Dockerfile` Stage 1) shrank `ffmpeg-core-*.wasm` from **30.74 MiB → 7.98 MiB Brotli** (3.85× egress reduction, zero runtime CPU) and cut fresh-profile Chrome 159 cold `ffmpeg_load_ms` on `https://webmcp-live.ghc.wtf/` from **2264 ms → 725 ms** (`ffmpeg_ms`: **813 ms**, warm worker **38 ms**, cached reload **129 ms**).
   - Cold load (< 0.8 s with Brotli) confirms lazy-loading `ffmpeg.wasm` on first ffmpeg tool use is ideal without preloading on page load.
 
+## 1k. Dual-surface WebMCP spec alignment: PR #416 (`window.toolManager`) & PR #420 (`Tool#execute()`) (2026-12-20)
+
+Two breaking W3C WebMCP specification PRs merged after the §1g review (`1fb314b`, 2026-12-10):
+
+- **PR #416 (merged 2026-12-14) — `window.toolManager` & `naturalLanguageProperties`:**
+  - Splits tool registration/lifecycle off `document.modelContext` onto `window.toolManager` (`registerTool()`, `waitForToolsUntil()`, `toolactivated`, `toolcancel`), leaving `document.modelContext` for discovery (`getTools()`, `toolchange`).
+  - Wraps tool metadata in `naturalLanguageProperties: { name, title?, description }` inside `registerTool()`.
+- **PR #420 (merged 2026-12-18) — `Tool#execute()`:**
+  - Removes `ModelContext#executeTool()` and moves execution directly onto `Tool#execute(input, options)` on the live `Tool` WebIDL handle returned by `getTools()`.
+- **Dual-surface implementation (`frontend/src/registry.ts`, `frontend/src/app.ts`):**
+  - `detectWebmcpSurfaces()` probes `window.toolManager` (`registerTool`) + `document.modelContext` (`getTools`) first (`surface: 'toolManager'`), falls back to legacy Chrome 154–159 `document.modelContext` (`registerTool` + `getTools` + `executeTool`, `surface: 'modelContext'`), and finally falls back to the in-app registry (`surface: 'fallback'`).
+  - `ToolHost` sends `naturalLanguageProperties` when registering on `window.toolManager`, flat metadata on legacy `document.modelContext`, routes `waitForToolsUntil()` to `window.toolManager` when present, prefers `tool.execute()` when exposed on the live `Tool` handle (without spreading/cloning WebIDL instances) before falling back to `document.modelContext.executeTool()`, and subscribes to `toolactivated` and `toolcancel` on the active event target (`window.toolManager` on split-surface browsers or `document.modelContext` on Chrome 159 OT) to re-emit normalized `ToolLifecycleEvent`s.
+  - `WebmcpLab` displays the detected surface in the header badge and WebMCP diagnostics panel, reports the active invocation path (`Tool#execute()` vs `document.modelContext.executeTool()`), and logs `toolactivated` / `toolcancel` events in the activity log and diagnostics panel.
+  - Verified in `frontend/src/registry.test.ts` against both `FakeSplitWebmcp` (all 17 studio tools registering with `naturalLanguageProperties`, zero drops/conflicts, `waitForToolsUntil`, `Tool#execute()`, and `toolactivated`/`toolcancel`) and legacy `FakeModelContext` (`spec` and `chrome154`).
+
 ## 2. Mid-session tool changes
 
 Live has no way to update `tools` after setup, so a WebMCP `toolchange` can

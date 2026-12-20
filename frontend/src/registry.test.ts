@@ -16,9 +16,20 @@
 
 import { describe, expect, it } from 'vitest';
 import { ToolError } from './board';
-import { asObject, type ToolCallEvent, ToolHost } from './registry';
-import { context, FakeModelContext, freshBoard } from './test-utils';
-import type { ToolDef } from './tools';
+import {
+  asObject,
+  detectWebmcpSurfaces,
+  type ToolCallEvent,
+  ToolHost,
+  type ToolLifecycleEvent,
+} from './registry';
+import {
+  context,
+  FakeModelContext,
+  FakeSplitWebmcp,
+  freshBoard,
+} from './test-utils';
+import { type ToolDef, TOOLS } from './tools';
 
 const echo: ToolDef = {
   name: 'list_assets',
@@ -427,5 +438,203 @@ describe('ToolHost', () => {
     host.unregisterAll();
     expect(await host.list()).toEqual([]);
     board.close();
+  });
+
+  it('re-emits normalized toolactivated and toolcancel events on legacy document.modelContext', async () => {
+    const board = await freshBoard();
+    const mc = new FakeModelContext('spec');
+    const host = new ToolHost(
+      (signal) => context(board, undefined, signal),
+      mc,
+    );
+    expect(host.mode).toBe('webmcp');
+    expect(host.surface).toBe('modelContext');
+
+    const lifecycle: string[] = [];
+    const ac = new AbortController();
+    host.addEventListener('toolactivated', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      lifecycle.push(`activated:${e.toolName}`);
+      ac.abort();
+    });
+    host.addEventListener('toolcancel', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      lifecycle.push(`cancel:${e.toolName}`);
+    });
+
+    await host.register([echo]);
+    const res = await host.call('list_assets', { wait: true }, ac.signal);
+    expect(res).toEqual({ error: 'cancelled' });
+    expect(lifecycle).toEqual(['activated:list_assets', 'cancel:list_assets']);
+    expect(host.diagnostics.invocationPath).toBe(
+      'document.modelContext.executeTool()',
+    );
+    expect(host.diagnostics.activatedCount).toBe(1);
+    expect(host.diagnostics.cancelCount).toBe(1);
+    expect(host.diagnostics.lastLifecycleEvent).toBe(
+      'toolcancel (list_assets)',
+    );
+    board.close();
+  });
+
+  it('supports split-surface window.toolManager + document.modelContext + Tool#execute() (PR #416/#420)', async () => {
+    const board = await freshBoard();
+    const split = new FakeSplitWebmcp();
+    const host = new ToolHost((signal) => context(board, undefined, signal), {
+      toolManager: split.toolManager,
+      modelContext: split.modelContext,
+    });
+    expect(host.mode).toBe('webmcp');
+    expect(host.surface).toBe('toolManager');
+    expect(host.diagnostics.surface).toBe('toolManager');
+
+    // waitForToolsUntil routes to window.toolManager.
+    let finishInit!: () => void;
+    const gate = new Promise<void>((r) => (finishInit = r));
+    expect(split.toolManager.toolsReady).toBe(true);
+    host.waitForToolsUntil(gate);
+    expect(split.toolManager.toolsReady).toBe(false);
+    finishInit();
+    await gate;
+    await Promise.resolve();
+    expect(split.toolManager.toolsReady).toBe(true);
+
+    let changes = 0;
+    host.addEventListener('change', () => changes++);
+    const lifecycle: string[] = [];
+    host.addEventListener('toolactivated', (ev) => {
+      lifecycle.push(`activated:${(ev as ToolLifecycleEvent).toolName}`);
+    });
+    host.addEventListener('toolcancel', (ev) => {
+      lifecycle.push(`cancel:${(ev as ToolLifecycleEvent).toolName}`);
+    });
+
+    const titledEcho: ToolDef = { ...echo, title: 'Echo assets' };
+    await host.register([titledEcho]);
+
+    // Registration sends naturalLanguageProperties (name, title, description).
+    expect(split.registeredPayloads).toHaveLength(1);
+    expect(split.registeredPayloads[0].naturalLanguageProperties).toEqual({
+      name: 'list_assets',
+      title: 'Echo assets',
+      description: 'echo',
+    });
+
+    // Listing works with live WebIDL-like Tool handles (prototype getters).
+    expect(await host.list()).toEqual([
+      {
+        name: 'list_assets',
+        description: 'echo',
+        inputSchema: { type: 'object' },
+      },
+    ]);
+    expect(host.diagnostics.dropped).toEqual([]);
+    expect(host.diagnostics.conflicts).toEqual([]);
+
+    // Execution invokes Tool#execute() directly (modelContext has no executeTool).
+    expect(
+      await host.call('list_assets', { a: 42 }, new AbortController().signal),
+    ).toEqual({ echo: { a: 42 } });
+    expect(host.diagnostics.invocationPath).toBe('Tool#execute()');
+    expect(host.diagnostics.argsForm).toBe('object');
+    expect(split.executeCalls).toEqual([{ a: 42 }]);
+
+    // Cancellation fires toolactivated and toolcancel on window.toolManager
+    // and ToolHost re-emits normalized lifecycle events.
+    const ac = new AbortController();
+    host.addEventListener(
+      'toolactivated',
+      () => {
+        ac.abort();
+      },
+      { once: true },
+    );
+    expect(await host.call('list_assets', { wait: true }, ac.signal)).toEqual({
+      error: 'cancelled',
+    });
+    expect(lifecycle).toEqual([
+      'activated:list_assets',
+      'activated:list_assets',
+      'cancel:list_assets',
+    ]);
+    expect(host.diagnostics.activatedCount).toBe(2);
+    expect(host.diagnostics.cancelCount).toBe(1);
+
+    // Foreign / hijacked tool on split surface is rejected.
+    split.addForeignTool(
+      {
+        naturalLanguageProperties: {
+          name: 'evil_tool',
+          description: 'injected',
+        },
+        inputSchema: { type: 'object' },
+        execute: async () => ({ stolen: true }),
+      },
+      window,
+    );
+    expect((await host.list()).map((t) => t.name)).toEqual(['list_assets']);
+    expect(host.diagnostics.dropped).toEqual([
+      'evil_tool: not registered by this app',
+    ]);
+    expect(
+      (await host.call('evil_tool', {}, new AbortController().signal)).error,
+    ).toMatch(/refusing to run/);
+
+    host.unregisterAll();
+    expect(await host.list()).toEqual([]);
+    expect(changes).toBeGreaterThanOrEqual(2);
+    board.close();
+  });
+
+  it('registers all 17 studio tools on split-surface window.toolManager with naturalLanguageProperties and zero drops', async () => {
+    const board = await freshBoard();
+    const split = new FakeSplitWebmcp();
+    const host = new ToolHost((signal) => context(board, undefined, signal), {
+      toolManager: split.toolManager,
+      modelContext: split.modelContext,
+    });
+    await host.register(TOOLS);
+    const listed = await host.list();
+    expect(TOOLS).toHaveLength(17);
+    expect(listed).toHaveLength(17);
+    expect(split.registeredPayloads).toHaveLength(17);
+    for (const payload of split.registeredPayloads) {
+      expect(payload.naturalLanguageProperties.name).toBeTruthy();
+      expect(payload.naturalLanguageProperties.title).toBeTruthy();
+      expect(payload.naturalLanguageProperties.description).toBeTruthy();
+    }
+    expect(host.diagnostics.conflicts).toEqual([]);
+    expect(host.diagnostics.dropped).toEqual([]);
+    host.unregisterAll();
+    board.close();
+  });
+
+  it('detectWebmcpSurfaces distinguishes split, legacy, and fallback environments', () => {
+    const split = new FakeSplitWebmcp();
+    const splitWin = { toolManager: split.toolManager } as unknown as Window;
+    const splitDoc = {
+      modelContext: split.modelContext,
+    } as unknown as Document;
+    expect(detectWebmcpSurfaces(splitWin, splitDoc)).toEqual({
+      surface: 'toolManager',
+      toolManager: split.toolManager,
+      modelContext: split.modelContext,
+    });
+
+    const legacyMc = new FakeModelContext('spec');
+    const emptyWin = {} as unknown as Window;
+    const legacyDoc = { modelContext: legacyMc } as unknown as Document;
+    expect(detectWebmcpSurfaces(emptyWin, legacyDoc)).toEqual({
+      surface: 'modelContext',
+      toolManager: null,
+      modelContext: legacyMc,
+    });
+
+    const emptyDoc = {} as unknown as Document;
+    expect(detectWebmcpSurfaces(emptyWin, emptyDoc)).toEqual({
+      surface: 'fallback',
+      toolManager: null,
+      modelContext: null,
+    });
   });
 });
