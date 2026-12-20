@@ -620,3 +620,265 @@ func TestLiveBridge_ConnectErrorRedactsServerAPIKey(t *testing.T) {
 		t.Errorf("live connect log missing [REDACTED] marker: %s", logs)
 	}
 }
+
+type flakyConnector struct {
+	mu       sync.Mutex
+	attempts int
+	failErr  error
+	session  *fakeSession
+	configs  []*genai.LiveConnectConfig
+}
+
+func (c *flakyConnector) Connect(_ context.Context, _, _ string, cfg *genai.LiveConnectConfig) (liveSessionAPI, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.attempts++
+	c.configs = append(c.configs, cfg)
+	if c.attempts == 1 && c.failErr != nil {
+		return nil, c.failErr
+	}
+	return c.session, nil
+}
+
+func TestBuildLiveConfigForBackend_ResumptionHandle(t *testing.T) {
+	decls, _ := toolDeclarations([]pageTool{cropTool()})
+	const handle = "handles/resumption-token-abc"
+
+	g4 := (&liveBridge{backend: backendGeminiAPI, model: "gemini-4-live"}).buildLiveConfigForBackend(backendGeminiAPI, "Fola", decls, handle)
+	if g4.SessionResumption == nil || g4.SessionResumption.Handle != handle {
+		t.Fatalf("gemini-api SessionResumption = %+v, want Handle=%q", g4.SessionResumption, handle)
+	}
+
+	vertex := (&liveBridge{backend: backendVertex, model: "gemini-3.8-live"}).buildLiveConfigForBackend(backendVertex, "Puck", decls, handle)
+	if vertex.SessionResumption != nil {
+		t.Fatalf("vertex SessionResumption = %+v, want nil even when handle is passed", vertex.SessionResumption)
+	}
+}
+
+func TestBridge_SessionResumption_GeminiAPISuccessSkipsGreeting(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prevLog)
+
+	const secretHandle = "handles/secret-resume-handle-xyz"
+	fs := newFakeSession()
+	conn := &flakyConnector{session: fs}
+	bridge := &liveBridge{
+		connector: conn,
+		backend:   backendGeminiAPI,
+		model:     "gemini-4-live",
+		location:  "us-central1",
+	}
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		bridge.handle(w, r)
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := ws.WriteJSON(setupMessage{
+		Tools:            []pageTool{cropTool()},
+		ResumptionHandle: secretHandle,
+	}); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var ready map[string]any
+	if err := ws.ReadJSON(&ready); err != nil || ready["type"] != "ready" {
+		t.Fatalf("ready = %+v (err=%v)", ready, err)
+	}
+	if ready["resumed"] != true {
+		t.Errorf("ready.resumed = %v, want true", ready["resumed"])
+	}
+
+	// Trigger SetupComplete; a resumed session must NOT send the greeting prompt.
+	fs.recv <- &genai.LiveServerMessage{SetupComplete: &genai.LiveServerSetupComplete{}}
+	select {
+	case rt := <-fs.realtime:
+		t.Fatalf("resumed session unexpectedly sent realtime greeting: %+v", rt)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	_ = ws.Close()
+	<-done
+
+	if len(conn.configs) != 1 || conn.configs[0].SessionResumption == nil || conn.configs[0].SessionResumption.Handle != secretHandle {
+		t.Fatalf("connect configs = %+v, want 1 config with handle %q", conn.configs, secretHandle)
+	}
+	if strings.Contains(logBuf.String(), secretHandle) {
+		t.Fatalf("raw resumptionHandle leaked into server logs: %s", logBuf.String())
+	}
+}
+
+func TestBridge_SessionResumption_FailedConnectFallsBackOnce(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prevLog)
+
+	const secretHandle = "handles/expired-handle-999"
+	fs := newFakeSession()
+	conn := &flakyConnector{
+		session: fs,
+		failErr: errors.New("invalid handle: " + secretHandle),
+	}
+	bridge := &liveBridge{
+		connector: conn,
+		backend:   backendGeminiAPI,
+		model:     "gemini-4-live",
+		location:  "us-central1",
+	}
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		bridge.handle(w, r)
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := ws.WriteJSON(setupMessage{
+		Tools:            []pageTool{cropTool()},
+		ResumptionHandle: secretHandle,
+	}); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var ready map[string]any
+	if err := ws.ReadJSON(&ready); err != nil || ready["type"] != "ready" {
+		t.Fatalf("ready = %+v (err=%v)", ready, err)
+	}
+	if ready["resumed"] != false {
+		t.Errorf("ready.resumed = %v, want false after fallback", ready["resumed"])
+	}
+
+	// Trigger SetupComplete; a fresh fallback session MUST keep GreetingPrompt.
+	fs.recv <- &genai.LiveServerMessage{SetupComplete: &genai.LiveServerSetupComplete{}}
+	select {
+	case rt := <-fs.realtime:
+		if rt.Text != greetingPrompt {
+			t.Errorf("greeting text = %q, want %q", rt.Text, greetingPrompt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected greeting prompt on fallback fresh session")
+	}
+
+	_ = ws.Close()
+	<-done
+
+	if len(conn.configs) != 2 {
+		t.Fatalf("connect attempts = %d, want 2", len(conn.configs))
+	}
+	if conn.configs[0].SessionResumption == nil || conn.configs[0].SessionResumption.Handle != secretHandle {
+		t.Errorf("attempt 1 SessionResumption = %+v, want Handle=%q", conn.configs[0].SessionResumption, secretHandle)
+	}
+	if conn.configs[1].SessionResumption == nil || conn.configs[1].SessionResumption.Handle != "" {
+		t.Errorf("attempt 2 SessionResumption = %+v, want empty Handle", conn.configs[1].SessionResumption)
+	}
+	if strings.Contains(logBuf.String(), secretHandle) {
+		t.Fatalf("raw resumptionHandle leaked into server logs: %s", logBuf.String())
+	}
+}
+
+func TestBridge_SessionResumption_VertexIgnoresHandleAndOversizedIgnored(t *testing.T) {
+	t.Run("vertex_ignores_handle", func(t *testing.T) {
+		fs := newFakeSession()
+		conn := &flakyConnector{session: fs}
+		bridge := &liveBridge{
+			connector: conn,
+			backend:   backendVertex,
+			model:     "gemini-3.8-live",
+			location:  "us-central1",
+		}
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			bridge.handle(w, r)
+		}))
+		defer srv.Close()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		if err := ws.WriteJSON(setupMessage{
+			Tools:            []pageTool{cropTool()},
+			ResumptionHandle: "handles/ignored-on-vertex",
+		}); err != nil {
+			t.Fatalf("write setup: %v", err)
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var ready map[string]any
+		if err := ws.ReadJSON(&ready); err != nil || ready["type"] != "ready" {
+			t.Fatalf("ready = %+v (err=%v)", ready, err)
+		}
+		if ready["resumed"] != false {
+			t.Errorf("vertex ready.resumed = %v, want false", ready["resumed"])
+		}
+		fs.recv <- &genai.LiveServerMessage{SetupComplete: &genai.LiveServerSetupComplete{}}
+		select {
+		case rt := <-fs.realtime:
+			if rt.Text != greetingPrompt {
+				t.Errorf("vertex greeting text = %q, want %q", rt.Text, greetingPrompt)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected greeting prompt on vertex")
+		}
+		_ = ws.Close()
+		<-done
+
+		if len(conn.configs) != 1 || conn.configs[0].SessionResumption != nil {
+			t.Fatalf("vertex SessionResumption = %+v, want nil", conn.configs[0].SessionResumption)
+		}
+	})
+
+	t.Run("oversized_handle_ignored", func(t *testing.T) {
+		fs := newFakeSession()
+		conn := &flakyConnector{session: fs}
+		bridge := &liveBridge{
+			connector: conn,
+			backend:   backendGeminiAPI,
+			model:     "gemini-4-live",
+		}
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			bridge.handle(w, r)
+		}))
+		defer srv.Close()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		if err := ws.WriteJSON(setupMessage{
+			Tools:            []pageTool{cropTool()},
+			ResumptionHandle: strings.Repeat("a", maxResumptionHandleBytes+1),
+		}); err != nil {
+			t.Fatalf("write setup: %v", err)
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var ready map[string]any
+		if err := ws.ReadJSON(&ready); err != nil || ready["type"] != "ready" {
+			t.Fatalf("ready = %+v (err=%v)", ready, err)
+		}
+		if ready["resumed"] != false {
+			t.Errorf("oversized handle ready.resumed = %v, want false", ready["resumed"])
+		}
+		_ = ws.Close()
+		<-done
+
+		if len(conn.configs) != 1 || conn.configs[0].SessionResumption == nil || conn.configs[0].SessionResumption.Handle != "" {
+			t.Fatalf("oversized handle SessionResumption = %+v, want empty Handle", conn.configs[0].SessionResumption)
+		}
+	})
+}

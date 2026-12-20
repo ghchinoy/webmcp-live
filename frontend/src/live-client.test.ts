@@ -419,4 +419,182 @@ describe('LiveClient', () => {
     live.stop();
     board.close();
   });
+
+  it('stores and clears resumptionHandle on session_resumption_update and sends it on toolchange reconnect', async () => {
+    const t = (name: string): ToolDef => ({
+      name,
+      description: name,
+      inputSchema: { type: 'object' },
+      execute: async () => ({ result: {} }),
+    });
+    const { live, host, sockets, board } = await setup([
+      t('list_assets'),
+      t('crop_image'),
+      t('filter_image'),
+    ]);
+    live.options.policy = 'reconnect';
+
+    // Store handle from session_resumption_update.
+    sockets[0].server({
+      type: 'session_resumption_update',
+      resumable: true,
+      newHandle: 'handles/h1',
+    });
+    // Reconnect on toolchange sends the stored handle.
+    host.unregister(['crop_image']);
+    await until(() => sockets.length === 2);
+    sockets[1].open();
+    expect(sockets[1].sent[0]).toMatchObject({
+      resumptionHandle: 'handles/h1',
+    });
+    sockets[1].server({
+      type: 'ready',
+      model: 'm',
+      tools: 2,
+      rejected: [],
+      resumed: true,
+    });
+
+    // Clear handle when resumable: false arrives.
+    sockets[1].server({
+      type: 'session_resumption_update',
+      resumable: false,
+    });
+    host.unregister(['filter_image']);
+    await until(() => sockets.length === 3);
+    sockets[2].open();
+    expect(sockets[2].sent[0].resumptionHandle).toBeUndefined();
+
+    // If a sent handle is rejected (ready with resumed: false), it is cleared.
+    sockets[2].server({
+      type: 'ready',
+      model: 'm',
+      tools: 1,
+      rejected: [],
+      resumed: false,
+    });
+    sockets[2].server({
+      type: 'session_resumption_update',
+      resumable: true,
+      newHandle: 'handles/stale',
+    });
+    await host.register([t('crop_image')]);
+    await until(() => sockets.length === 4);
+    sockets[3].open();
+    expect(sockets[3].sent[0]).toMatchObject({
+      resumptionHandle: 'handles/stale',
+    });
+    sockets[3].server({
+      type: 'ready',
+      model: 'm',
+      tools: 2,
+      rejected: [],
+      resumed: false,
+    });
+    host.unregister(['crop_image']);
+    await until(() => sockets.length === 5);
+    sockets[4].open();
+    expect(sockets[4].sent[0].resumptionHandle).toBeUndefined();
+
+    live.stop();
+    board.close();
+  });
+
+  it('reconnects proactively on go_away with the stored handle without entering error state', async () => {
+    const { live, sockets, board } = await setup([]);
+    sockets[0].server({
+      type: 'session_resumption_update',
+      resumable: true,
+      newHandle: 'handles/go-away-1',
+    });
+
+    // Duplicate go_away frames should only schedule one reconnect.
+    sockets[0].server({ type: 'go_away', timeLeftMs: 120 });
+    sockets[0].server({ type: 'go_away', timeLeftMs: 120 });
+    await until(() => sockets.length === 2);
+    expect(live.state).toBe('connecting');
+    sockets[1].open();
+    expect(sockets[1].sent[0]).toMatchObject({
+      resumptionHandle: 'handles/go-away-1',
+    });
+    sockets[1].server({
+      type: 'ready',
+      model: 'm',
+      tools: 0,
+      rejected: [],
+      resumed: true,
+    });
+    expect(live.state).toBe('live');
+
+    // Wait briefly to confirm no second concurrent reconnect fires.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(sockets).toHaveLength(2);
+    live.stop();
+    board.close();
+  });
+
+  it('defers go_away reconnect until active tool calls finish when time allows', async () => {
+    let finishTool!: () => void;
+    const slow: ToolDef = {
+      name: 'list_assets',
+      description: 'slow',
+      inputSchema: { type: 'object' },
+      execute: () =>
+        new Promise((resolve) => {
+          finishTool = () => resolve({ result: { ok: true } });
+        }),
+    };
+    const { live, sockets, board } = await setup([slow], false);
+    sockets[0].server({
+      type: 'session_resumption_update',
+      resumable: true,
+      newHandle: 'handles/defer-1',
+    });
+    sockets[0].server({
+      type: 'tool_call',
+      id: 'c1',
+      name: 'list_assets',
+      args: {},
+    });
+    await until(() => typeof finishTool === 'function');
+
+    sockets[0].server({ type: 'go_away', timeLeftMs: 5000 });
+    await new Promise((r) => setTimeout(r, 80));
+    // Still running tool call; should not have reconnected yet.
+    expect(sockets).toHaveLength(1);
+
+    finishTool();
+    await until(() => sockets.length === 2);
+    expect(sockets[0].sent.some((m) => m.type === 'tool_result')).toBe(true);
+    sockets[1].open();
+    expect(sockets[1].sent[0]).toMatchObject({
+      resumptionHandle: 'handles/defer-1',
+    });
+    live.stop();
+    board.close();
+  });
+
+  it('stop() clears resumptionHandle and cancels pending go_away timers', async () => {
+    const { live, sockets, board } = await setup([]);
+    sockets[0].server({
+      type: 'session_resumption_update',
+      resumable: true,
+      newHandle: 'handles/cleared-on-stop',
+    });
+    sockets[0].server({ type: 'go_away', timeLeftMs: 80 });
+    live.stop();
+    expect(live.state).toBe('idle');
+
+    // Pending go_away timer must not reconnect after stop().
+    await new Promise((r) => setTimeout(r, 150));
+    expect(sockets).toHaveLength(1);
+
+    // Brand-new start() must not send the previous session's handle.
+    await live.start();
+    expect(sockets).toHaveLength(2);
+    sockets[1].open();
+    expect(sockets[1].sent[0].resumptionHandle).toBeUndefined();
+    live.stop();
+    board.close();
+  });
 });

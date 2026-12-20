@@ -24,8 +24,9 @@ export type LiveState = 'idle' | 'connecting' | 'live' | 'error';
  * What to do when the page's tools change during a session:
  * - `superset`: keep the tools advertised at connect time (calls to a tool
  *   that has gone away return an error);
- * - `reconnect`: restart the Live session with the new tool list (the model
- *   loses the conversation so far).
+ * - `reconnect`: restart the Live session with the new tool list (preserves
+ *   conversation via session resumption on Gemini Developer API v1beta;
+ *   starts a fresh session on Vertex AI).
  */
 export type ToolChangePolicy = 'superset' | 'reconnect';
 
@@ -108,6 +109,10 @@ export class LiveClient extends EventTarget {
   private stopping = false;
   private recentCalls: { key: string; id: string; at: number }[] = [];
   private reconnecting = false;
+  private resumptionHandle = '';
+  private sentResumptionHandle = false;
+  private goAwayTimer: ReturnType<typeof setTimeout> | null = null;
+  private goAwayPending = false;
 
   constructor(
     host: ToolHost,
@@ -126,6 +131,14 @@ export class LiveClient extends EventTarget {
   }
 
   async start(): Promise<void> {
+    if (this.ws) return;
+    this.resumptionHandle = '';
+    this.sentResumptionHandle = false;
+    this.clearGoAwayTimer();
+    return this.connect(false);
+  }
+
+  private async connect(useResumption: boolean): Promise<void> {
     if (this.ws) return;
     this.stopping = false;
     this.error = '';
@@ -151,6 +164,8 @@ export class LiveClient extends EventTarget {
     const ws = this.socket(url);
     ws.binaryType = 'arraybuffer';
     this.ws = ws;
+    const handle = useResumption ? this.resumptionHandle : '';
+    this.sentResumptionHandle = handle !== '';
     ws.onopen = () => {
       ws.send(
         JSON.stringify({
@@ -158,6 +173,7 @@ export class LiveClient extends EventTarget {
           tools,
           seeResults: this.options.seeResults,
           ...(apiKey ? { apiKey } : {}),
+          ...(handle ? { resumptionHandle: handle } : {}),
         }),
       );
     };
@@ -171,6 +187,9 @@ export class LiveClient extends EventTarget {
 
   stop(): void {
     this.stopping = true;
+    this.reconnecting = false;
+    this.resumptionHandle = '';
+    this.sentResumptionHandle = false;
     this.ws?.close(1000);
     this.teardown();
     this.setState('idle');
@@ -196,12 +215,17 @@ export class LiveClient extends EventTarget {
     switch (m.type) {
       case 'ready': {
         const rejected = (m.rejected as string[] | null) ?? [];
+        const resumed = m.resumed === true;
+        if (this.sentResumptionHandle && !resumed) {
+          this.resumptionHandle = '';
+        }
+        this.sentResumptionHandle = false;
         this.declared = Number(m.tools) || 0;
         this.rejected = rejected;
         this.setState('live');
         this.addLog({
           kind: 'info',
-          text: `Live ready (${m.model}), ${m.tools} tools via ${this.host.mode}${rejected.length ? `, rejected: ${rejected.join(', ')}` : ''}`,
+          text: `Live ready (${m.model}${resumed ? ', resumed' : ''}), ${m.tools} tools via ${this.host.mode}${rejected.length ? `, rejected: ${rejected.join(', ')}` : ''}`,
         });
         this.audio
           .startMic((b64) =>
@@ -250,6 +274,9 @@ export class LiveClient extends EventTarget {
           this.calls.delete(id);
           this.addLog({ kind: 'cancel', id, text: `cancelled (${m.reason})` });
         }
+        if (this.goAwayPending && this.calls.size === 0) {
+          this.reconnect('Gemini Live closing soon: reconnecting');
+        }
         break;
       case 'tool_timing':
         this.addLog({
@@ -258,6 +285,18 @@ export class LiveClient extends EventTarget {
           name: String(m.name),
           text: `round trip ${m.roundTripMs} ms (tool ${m.execMs} ms)`,
         });
+        break;
+      case 'session_resumption_update':
+        if (m.resumable === true) {
+          if (typeof m.newHandle === 'string' && m.newHandle.trim()) {
+            this.resumptionHandle = m.newHandle.trim();
+          }
+        } else if (m.resumable === false) {
+          this.resumptionHandle = '';
+        }
+        break;
+      case 'go_away':
+        this.onGoAway(m.timeLeftMs);
         break;
       case 'status':
         this.addLog({ kind: 'info', text: String(m.message) });
@@ -322,27 +361,64 @@ export class LiveClient extends EventTarget {
       text: result.error ? String(result.error) : summarizeResult(result),
     });
     this.send({ type: 'tool_result', id, name, result, image, execMs });
+    if (this.goAwayPending && this.calls.size === 0) {
+      this.reconnect('Gemini Live closing soon: reconnecting');
+    }
   }
 
-  private onToolsChanged(): void {
+  private onGoAway(rawTimeLeftMs: unknown): void {
     if (
       this.state !== 'live' ||
-      this.options.policy !== 'reconnect' ||
-      this.reconnecting
+      this.stopping ||
+      this.reconnecting ||
+      this.goAwayTimer !== null
     )
       return;
+    const parsed = Number(rawTimeLeftMs);
+    const timeLeftMs = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    const leadMs = Math.min(2000, Math.floor(timeLeftMs * 0.25));
+    const deadlineDelayMs = Math.max(0, timeLeftMs - leadMs);
+    const delayMs =
+      this.calls.size > 0 ? deadlineDelayMs : Math.min(250, deadlineDelayMs);
+    this.goAwayPending = true;
+    this.addLog({
+      kind: 'info',
+      text: `Gemini Live closing soon (${Math.round(timeLeftMs)} ms left): scheduling reconnect`,
+    });
+    this.goAwayTimer = setTimeout(() => {
+      this.goAwayTimer = null;
+      this.reconnect('Gemini Live closing soon: reconnecting');
+    }, delayMs);
+  }
+
+  private clearGoAwayTimer(): void {
+    if (this.goAwayTimer !== null) {
+      clearTimeout(this.goAwayTimer);
+      this.goAwayTimer = null;
+    }
+    this.goAwayPending = false;
+  }
+
+  private reconnect(reason: string): void {
+    if (this.state !== 'live' || this.reconnecting || this.stopping) return;
     this.reconnecting = true;
     this.addLog({
       kind: 'info',
-      text: 'Tools changed: reconnecting the Live session',
+      text: reason,
     });
     this.stopping = true;
     this.ws?.close(1000);
     this.teardown();
     queueMicrotask(() => {
+      if (!this.reconnecting) return;
       this.reconnecting = false;
-      void this.start();
+      void this.connect(true);
     });
+  }
+
+  private onToolsChanged(): void {
+    if (this.options.policy !== 'reconnect') return;
+    this.reconnect('Tools changed: reconnecting the Live session');
   }
 
   private onClose(ws: WebSocket, code: number, reason: string): void {
@@ -359,6 +435,7 @@ export class LiveClient extends EventTarget {
   }
 
   private teardown(): void {
+    this.clearGoAwayTimer();
     for (const ac of this.calls.values()) ac.abort();
     this.calls.clear();
     this.ws = null;

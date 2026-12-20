@@ -31,12 +31,13 @@ import (
 )
 
 const (
-	maxSetupBytes    = 256 << 10
-	maxMessageBytes  = livebridge.MaxClientMessageBytes
-	defaultVoice     = "Callirrhoe"
-	greetingPrompt   = "Greet the user in one short sentence and offer to create or edit images."
-	backendVertex    = "vertex"
-	backendGeminiAPI = "gemini-api"
+	maxSetupBytes            = 256 << 10
+	maxResumptionHandleBytes = 4096
+	maxMessageBytes          = livebridge.MaxClientMessageBytes
+	defaultVoice             = "Callirrhoe"
+	greetingPrompt           = "Greet the user in one short sentence and offer to create or edit images."
+	backendVertex            = "vertex"
+	backendGeminiAPI         = "gemini-api"
 )
 
 // Durations; variables so tests can shrink them.
@@ -110,10 +111,10 @@ func (b *liveBridge) effectiveBackend() string {
 }
 
 func (b *liveBridge) buildLiveConfig(voice string, decls []*genai.FunctionDeclaration) *genai.LiveConnectConfig {
-	return b.buildLiveConfigForBackend(b.effectiveBackend(), voice, decls)
+	return b.buildLiveConfigForBackend(b.effectiveBackend(), voice, decls, "")
 }
 
-func (b *liveBridge) buildLiveConfigForBackend(backend, voice string, decls []*genai.FunctionDeclaration) *genai.LiveConnectConfig {
+func (b *liveBridge) buildLiveConfigForBackend(backend, voice string, decls []*genai.FunctionDeclaration, resumptionHandle string) *genai.LiveConnectConfig {
 	// Vertex AI v1beta1 accepts explicit LanguageCodes on AudioTranscriptionConfig;
 	// Gemini Developer API v1beta rejects languageCodes (1007) and expects {}.
 	transcriptionCfg := &genai.AudioTranscriptionConfig{LanguageCodes: []string{"en-US"}}
@@ -134,7 +135,9 @@ func (b *liveBridge) buildLiveConfigForBackend(backend, voice string, decls []*g
 	}
 	if backend == backendGeminiAPI {
 		// Session resumption handles work on v1beta (dormant on Vertex v1beta1).
-		cfg.SessionResumption = &genai.SessionResumptionConfig{}
+		cfg.SessionResumption = &genai.SessionResumptionConfig{
+			Handle: resumptionHandle,
+		}
 	}
 	if len(decls) > 0 {
 		cfg.Tools = []*genai.Tool{{FunctionDeclarations: decls}}
@@ -146,10 +149,11 @@ var upgrader = websocket.Upgrader{CheckOrigin: allowOrigin}
 
 // setupMessage is the first browser message.
 type setupMessage struct {
-	Voice      string     `json:"voice"`
-	Tools      []pageTool `json:"tools"`
-	SeeResults bool       `json:"seeResults"`
-	APIKey     string     `json:"apiKey,omitempty"`
+	Voice            string     `json:"voice"`
+	Tools            []pageTool `json:"tools"`
+	SeeResults       bool       `json:"seeResults"`
+	APIKey           string     `json:"apiKey,omitempty"`
+	ResumptionHandle string     `json:"resumptionHandle,omitempty"`
 }
 
 func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
@@ -260,13 +264,48 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		_ = ws.WriteClose(websocket.CloseInvalidFramePayloadData, "Gemini API key required")
 		return
 	}
-	cfg := b.buildLiveConfigForBackend(backend, voice, decls)
+	resumptionHandle := strings.TrimSpace(setup.ResumptionHandle)
+	if len(resumptionHandle) > maxResumptionHandleBytes {
+		reqLog.Warn("ignoring oversized resumption handle",
+			"event", "resumption_handle_ignored",
+			"length", len(resumptionHandle),
+			"maxLength", maxResumptionHandleBytes,
+		)
+		resumptionHandle = ""
+	}
+	if backend != backendGeminiAPI {
+		resumptionHandle = ""
+	}
+	cfg := b.buildLiveConfigForBackend(backend, voice, decls, resumptionHandle)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	resumed := resumptionHandle != ""
+	resumptionFallback := false
 	upstream, err := connector.Connect(ctx, b.model, b.location, cfg)
+	if err != nil && resumed && ctx.Err() == nil {
+		reqLog.Warn("resumed Gemini Live connect failed; retrying fresh session",
+			"event", "live_resume_fallback",
+			"backend", backend,
+			"model", b.model,
+			"clientKeyProvided", clientKey != "",
+			"err", redactSecret(err.Error(), clientKey, b.serverAPIKey, resumptionHandle),
+		)
+		resumed = false
+		resumptionFallback = true
+		cfg = b.buildLiveConfigForBackend(backend, voice, decls, "")
+		upstream, err = connector.Connect(ctx, b.model, b.location, cfg)
+	}
 	if err != nil {
-		reqLog.Error("connecting to Gemini Live", "event", "live_connect_failed", "backend", backend, "model", b.model, "clientKeyProvided", clientKey != "", "err", redactSecret(err.Error(), clientKey, b.serverAPIKey))
+		reqLog.Error("connecting to Gemini Live",
+			"event", "live_connect_failed",
+			"backend", backend,
+			"model", b.model,
+			"clientKeyProvided", clientKey != "",
+			"resumptionAttempted", resumptionHandle != "",
+			"resumptionFallback", resumptionFallback,
+			"err", redactSecret(err.Error(), clientKey, b.serverAPIKey, resumptionHandle),
+		)
 		_ = ws.WriteClose(websocket.CloseInternalServerErr, "Failed to connect")
 		return
 	}
@@ -279,7 +318,15 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		CancelEventType:  "tool_cancel",
 	})
 
-	_ = ws.WriteJSON(map[string]any{"type": "ready", "model": b.model, "backend": backend, "authMode": b.authMode, "tools": len(decls), "rejected": rejected})
+	_ = ws.WriteJSON(map[string]any{
+		"type":     "ready",
+		"model":    b.model,
+		"backend":  backend,
+		"authMode": b.authMode,
+		"tools":    len(decls),
+		"rejected": rejected,
+		"resumed":  resumed,
+	})
 	sessionLogger := reqLog.With(
 		"authMode", b.authMode,
 		"backend", backend,
@@ -289,13 +336,25 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		"clientKeyProvided", clientKey != "",
 	)
 	sessionStarted = true
-	sessionLogger.Info("live session started", "event", "session_started", "activeSessions", active, "tools", len(decls), "rejected", len(rejected), "seeResults", setup.SeeResults)
+	sessionLogger.Info("live session started",
+		"event", "session_started",
+		"activeSessions", active,
+		"tools", len(decls),
+		"rejected", len(rejected),
+		"seeResults", setup.SeeResults,
+		"resumed", resumed,
+		"resumptionFallback", resumptionFallback,
+	)
 
+	prompt := greetingPrompt
+	if resumed {
+		prompt = ""
+	}
 	bridge := livebridge.NewBridge(ctx, ws, upstream, livebridge.BridgeConfig{
 		Mode:                     livebridge.ModeAudio,
 		Model:                    b.model,
 		Location:                 b.location,
-		GreetingPrompt:           greetingPrompt,
+		GreetingPrompt:           prompt,
 		EmitTurnComplete:         true,
 		MaxClientTextRunes:       4000,
 		AudioDelivery:            livebridge.AudioDeliveryBinary,

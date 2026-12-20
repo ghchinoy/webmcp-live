@@ -311,8 +311,13 @@ only be handled by one of two policies (switch in the side panel):
 - `superset` (default): keep the declarations from connect time. A call to a
   tool that has been unregistered since returns `{error: "... turned off ..."}`.
   The conversation is kept.
-- `reconnect`: close and reopen the Live session with the new list. The model
-  loses the conversation (`SessionResumption` is dormant on Vertex AI).
+- `reconnect`: close and reopen the Live session with the new list. On Gemini
+  Developer API `v1beta`, `LiveClient` sends the stored native
+  `resumptionHandle` (and proactively reconnects on upstream `go_away` notices)
+  so conversation state is preserved and the initial greeting is skipped; if a
+  handle is expired or rejected, the server retries once as a fresh session. On
+  Vertex AI `v1beta1`, `SessionResumption` remains dormant, so `reconnect`
+  falls back to a fresh session.
 
 TODO (host): test with real voice whether the model recovers from the
 "turned off" error, and how disruptive the reconnect is.
