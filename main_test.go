@@ -311,8 +311,11 @@ func TestAPIConfigAndImageBYOKPolicy(t *testing.T) {
 		if wErr.Code != http.StatusBadGateway {
 			t.Errorf("error status = %d, want 502", wErr.Code)
 		}
-		if strings.Contains(wErr.Body.String(), secretKey) {
-			t.Errorf("error body leaked secret key: %q", wErr.Body.String())
+		if got := strings.TrimSpace(wErr.Body.String()); got != "image generation failed" {
+			t.Errorf("error body = %q, want generic %q", got, "image generation failed")
+		}
+		if strings.Contains(wErr.Body.String(), secretKey) || strings.Contains(wErr.Body.String(), "bad key") {
+			t.Errorf("error body leaked upstream error: %q", wErr.Body.String())
 		}
 	})
 
@@ -345,6 +348,120 @@ func TestAPIConfigAndImageBYOKPolicy(t *testing.T) {
 			t.Errorf("strict BYOK /api/config = %+v, want requiresClientKey=true allowClientKey=true", out)
 		}
 	})
+}
+
+func TestImage502GenericAndServerKeyRedaction(t *testing.T) {
+	const serverKey = "AIza-server-secret-777"
+	const upstreamLeak = `creating genai client for "global": open /tmp/nonexistent-adc-canary.json: bad key ` + serverKey
+
+	var logBuf bytes.Buffer
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(prevLog)
+
+	svc := &imageService{
+		authMode:     authModeGeminiAPI,
+		serverAPIKey: serverKey,
+		model:        "gemini-nano-banana-2.1",
+		generate: func(_ context.Context, _ string, _ []*genai.Part, _ string) (*genai.Blob, error) {
+			return nil, errors.New(upstreamLeak)
+		},
+	}
+
+	t.Run("generate_returns_generic_502_and_redacts_server_key_in_logs", func(t *testing.T) {
+		logBuf.Reset()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"a lighthouse"}`))
+		svc.handleGenerate(w, req)
+
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", w.Code)
+		}
+		if got := strings.TrimSpace(w.Body.String()); got != "image generation failed" {
+			t.Errorf("body = %q, want %q", got, "image generation failed")
+		}
+		for _, forbidden := range []string{serverKey, "nonexistent-adc-canary.json", "global", "creating genai client"} {
+			if strings.Contains(w.Body.String(), forbidden) {
+				t.Errorf("response body leaked %q: %q", forbidden, w.Body.String())
+			}
+		}
+
+		logs := logBuf.String()
+		if strings.Contains(logs, serverKey) {
+			t.Errorf("server log leaked server API key: %s", logs)
+		}
+		if !strings.Contains(logs, "[REDACTED]") {
+			t.Errorf("server log missing [REDACTED] marker: %s", logs)
+		}
+	})
+
+	t.Run("edit_returns_generic_502_and_redacts_server_key_in_logs", func(t *testing.T) {
+		logBuf.Reset()
+		w := httptest.NewRecorder()
+		body := `{"instruction":"make it dusk","image":"` + pngURL + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/images/edit", strings.NewReader(body))
+		svc.handleEdit(w, req)
+
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502 (body=%q)", w.Code, w.Body.String())
+		}
+		if got := strings.TrimSpace(w.Body.String()); got != "image generation failed" {
+			t.Errorf("body = %q, want %q", got, "image generation failed")
+		}
+		for _, forbidden := range []string{serverKey, "nonexistent-adc-canary.json", "global", "creating genai client"} {
+			if strings.Contains(w.Body.String(), forbidden) {
+				t.Errorf("response body leaked %q: %q", forbidden, w.Body.String())
+			}
+		}
+
+		logs := logBuf.String()
+		if strings.Contains(logs, serverKey) {
+			t.Errorf("server log leaked server API key: %s", logs)
+		}
+		if !strings.Contains(logs, "[REDACTED]") {
+			t.Errorf("server log missing [REDACTED] marker: %s", logs)
+		}
+	})
+}
+
+func TestRedactSecret(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		msg     string
+		secrets []string
+		want    string
+	}{
+		{
+			name:    "redacts_server_key_when_client_key_empty",
+			msg:     "request failed for key=AIza-server-123",
+			secrets: []string{"", "AIza-server-123"},
+			want:    "request failed for key=[REDACTED]",
+		},
+		{
+			name:    "redacts_both_client_and_server_keys",
+			msg:     "client=AIza-client-1 server=AIza-server-2",
+			secrets: []string{"AIza-client-1", "AIza-server-2"},
+			want:    "client=[REDACTED] server=[REDACTED]",
+		},
+		{
+			name:    "empty_secrets_leave_message_unchanged",
+			msg:     "upstream timeout",
+			secrets: []string{"", ""},
+			want:    "upstream timeout",
+		},
+		{
+			name:    "no_secrets_leave_message_unchanged",
+			msg:     "upstream timeout",
+			secrets: nil,
+			want:    "upstream timeout",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := redactSecret(tc.msg, tc.secrets...); got != tc.want {
+				t.Errorf("redactSecret(%q, %q) = %q, want %q", tc.msg, tc.secrets, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestStaticHandler_PrecompressedAssets(t *testing.T) {

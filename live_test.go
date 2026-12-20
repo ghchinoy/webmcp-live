@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -562,5 +563,60 @@ func TestLiveBridge_SessionEndedLogsStats(t *testing.T) {
 	counts, ok := ended["toolCounts"].(map[string]any)
 	if !ok || counts["crop_image"] != float64(1) {
 		t.Errorf("toolCounts = %#v, want map[crop_image:1]", ended["toolCounts"])
+	}
+}
+
+type failingConnector struct {
+	err error
+}
+
+func (c *failingConnector) Connect(_ context.Context, _, _ string, _ *genai.LiveConnectConfig) (liveSessionAPI, error) {
+	return nil, c.err
+}
+
+func TestLiveBridge_ConnectErrorRedactsServerAPIKey(t *testing.T) {
+	const serverKey = "AIza-live-server-secret-555"
+
+	var logBuf bytes.Buffer
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError})))
+	defer slog.SetDefault(prevLog)
+
+	bridge := &liveBridge{
+		connector:    &failingConnector{err: errors.New("dial failed with key " + serverKey)},
+		authMode:     authModeGeminiAPI,
+		serverAPIKey: serverKey,
+		backend:      backendGeminiAPI,
+		model:        "gemini-4-live",
+	}
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		bridge.handle(w, r)
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = ws.Close() }()
+	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}}); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = ws.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseInternalServerErr || closeErr.Text != "Failed to connect" {
+		t.Errorf("close err = %v, want 1011 %q", err, "Failed to connect")
+	}
+	<-done
+
+	logs := logBuf.String()
+	if strings.Contains(logs, serverKey) {
+		t.Errorf("live connect log leaked server API key: %s", logs)
+	}
+	if !strings.Contains(logs, "[REDACTED]") {
+		t.Errorf("live connect log missing [REDACTED] marker: %s", logs)
 	}
 }
