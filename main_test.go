@@ -38,6 +38,8 @@ func TestStaticHandler_RoutesAndCaching(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>app</html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "favicon.svg"), []byte("<svg/>"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "robots.txt"), []byte("User-agent: PerplexityBot\nDisallow: /\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "assets", "core-abc.wasm"), []byte("wasm"), 0o644)
 	h := staticHandler(dir)
 	for _, tc := range []struct {
@@ -47,6 +49,9 @@ func TestStaticHandler_RoutesAndCaching(t *testing.T) {
 		{"/", "app", "no-cache", 200},
 		{"/about", "app", "no-cache", 200},
 		{"/about/", "app", "no-cache", 200},
+		{"/favicon.svg", "<svg/>", "max-age=86400", 200},
+		{"/favicon.ico", "<svg/>", "max-age=86400", 200},
+		{"/robots.txt", "PerplexityBot", "max-age=86400", 200},
 		{"/assets/core-abc.wasm", "wasm", "immutable", 200},
 		{"/missing.txt", "", "", 404}, // http.Error drops Cache-Control
 	} {

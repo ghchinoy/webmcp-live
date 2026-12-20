@@ -336,6 +336,7 @@ func newMux(cfg config, images *imageService, live *liveBridge) http.Handler {
 	imgLimit := newIPRateLimiter(0.5, 10, defaultMaxRateLimitEntries)
 	wsLimit := newIPRateLimiter(0.1, 6, defaultMaxRateLimitEntries)
 	assetLimit := newIPRateLimiter(1.0, 30, defaultMaxRateLimitEntries)
+	pageLimit := newIPRateLimiter(2.0, 40, defaultMaxRateLimitEntries)
 	static := staticHandler(cfg.distDir)
 
 	mux.HandleFunc("GET /api/config", sameOrigin(handleClientConfig(cfg, live)))
@@ -344,7 +345,7 @@ func newMux(cfg config, images *imageService, live *liveBridge) http.Handler {
 	mux.HandleFunc("GET /ws/live", wsLimit.wrapFunc("ws_live", live.handle))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("OK")) })
 	mux.Handle("/assets/", assetLimit.wrap("assets", static))
-	mux.Handle("/", static)
+	mux.Handle("/", pageLimit.wrap("pages", static))
 	return withSecurityHeaders(withOriginTrial(cfg.otTokens, mux))
 }
 
@@ -389,6 +390,7 @@ var spaRoutes = map[string]bool{"/": true, "/about": true}
 func staticHandler(dir string) http.Handler {
 	files := http.FileServer(http.Dir(dir))
 	index := filepath.Join(dir, "index.html")
+	favicon := filepath.Join(dir, "favicon.svg")
 	cleanDir := filepath.Clean(dir)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimSuffix(r.URL.Path, "/")
@@ -399,6 +401,13 @@ func staticHandler(dir string) http.Handler {
 		case spaRoutes[p]:
 			w.Header().Set("Cache-Control", "no-cache")
 			http.ServeFile(w, r, index)
+		case r.URL.Path == "/favicon.ico" || r.URL.Path == "/favicon.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			http.ServeFile(w, r, favicon)
+		case r.URL.Path == "/robots.txt":
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			files.ServeHTTP(w, r)
 		case strings.HasPrefix(r.URL.Path, "/assets/"):
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			w.Header().Add("Vary", "Accept-Encoding")
