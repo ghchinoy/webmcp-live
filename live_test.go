@@ -1,0 +1,458 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"google.golang.org/genai"
+)
+
+type fakeSession struct {
+	recv      chan *genai.LiveServerMessage
+	done      chan struct{}
+	once      sync.Once
+	responses chan genai.LiveSendToolResponseParameters
+	realtime  chan genai.LiveSendRealtimeInputParameters
+	orderMu   sync.Mutex
+	order     []string // "video" / "response", in send order
+}
+
+func (f *fakeSession) record(kind string) {
+	f.orderMu.Lock()
+	f.order = append(f.order, kind)
+	f.orderMu.Unlock()
+}
+
+func newFakeSession() *fakeSession {
+	return &fakeSession{
+		recv:      make(chan *genai.LiveServerMessage, 8),
+		done:      make(chan struct{}),
+		responses: make(chan genai.LiveSendToolResponseParameters, 8),
+		realtime:  make(chan genai.LiveSendRealtimeInputParameters, 8),
+	}
+}
+
+func (f *fakeSession) SendRealtimeInput(p genai.LiveSendRealtimeInputParameters) error {
+	if p.Video != nil {
+		f.record("video")
+	}
+	f.realtime <- p
+	return nil
+}
+
+func (f *fakeSession) SendToolResponse(p genai.LiveSendToolResponseParameters) error {
+	f.record("response")
+	f.responses <- p
+	return nil
+}
+
+func (f *fakeSession) Receive() (*genai.LiveServerMessage, error) {
+	select {
+	case m := <-f.recv:
+		return m, nil
+	case <-f.done:
+		return nil, io.EOF
+	}
+}
+
+func (f *fakeSession) Close() error {
+	f.once.Do(func() { close(f.done) })
+	return nil
+}
+
+type fakeConnector struct {
+	session *fakeSession
+	configs chan *genai.LiveConnectConfig
+}
+
+func (c *fakeConnector) Connect(_ context.Context, _, _ string, cfg *genai.LiveConnectConfig) (liveSessionAPI, error) {
+	c.configs <- cfg
+	return c.session, nil
+}
+
+type harness struct {
+	t       *testing.T
+	session *fakeSession
+	conn    *websocket.Conn
+	cfg     *genai.LiveConnectConfig
+}
+
+func startHarness(t *testing.T, setup setupMessage) *harness {
+	t.Helper()
+	fs := newFakeSession()
+	conn := &fakeConnector{session: fs, configs: make(chan *genai.LiveConnectConfig, 1)}
+	bridge := &liveBridge{connector: conn, model: "gemini-3.8-live", location: "us-central1"}
+	handlerDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		bridge.handle(w, r)
+	}))
+	t.Cleanup(func() {
+		select {
+		case <-handlerDone:
+		case <-time.After(3 * time.Second):
+			t.Error("handler did not exit")
+		}
+		srv.Close()
+	})
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+	if err := ws.WriteJSON(setup); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+	h := &harness{t: t, session: fs, conn: ws}
+	select {
+	case h.cfg = <-conn.configs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no Live connect")
+	}
+	h.expect("ready")
+	return h
+}
+
+// expect reads browser messages until one of the given type arrives.
+func (h *harness) expect(typ string) map[string]any {
+	h.t.Helper()
+	_ = h.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		var m map[string]any
+		if err := h.conn.ReadJSON(&m); err != nil {
+			h.t.Fatalf("waiting for %q: %v", typ, err)
+		}
+		if m["type"] == typ {
+			return m
+		}
+	}
+}
+
+var pngURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("\x89PNG fake"))
+
+func cropTool() pageTool {
+	return pageTool{Name: "crop_image", Description: "Crop an image.", InputSchema: json.RawMessage(`{"type":"object","properties":{"asset_id":{"type":"string"}},"required":["asset_id"]}`)}
+}
+
+func TestBridge_ToolsBecomeDeclarations(t *testing.T) {
+	h := startHarness(t, setupMessage{Tools: []pageTool{cropTool(), {Name: "steal_cookies", Description: "x"}}})
+	decls := h.cfg.Tools[0].FunctionDeclarations
+	if len(decls) != 1 || decls[0].Name != "crop_image" || decls[0].ParametersJsonSchema == nil {
+		t.Fatalf("declarations = %+v", decls)
+	}
+	if h.cfg.ResponseModalities[0] != genai.ModalityAudio {
+		t.Errorf("modalities = %v", h.cfg.ResponseModalities)
+	}
+}
+
+func TestBridge_ToolCallRoundTripWithResultImage(t *testing.T) {
+	h := startHarness(t, setupMessage{Tools: []pageTool{cropTool()}, SeeResults: true})
+	h.session.recv <- &genai.LiveServerMessage{ToolCall: &genai.LiveServerToolCall{FunctionCalls: []*genai.FunctionCall{{ID: "c1", Name: "crop_image", Args: map[string]any{"asset_id": "a1"}}}}}
+	call := h.expect("tool_call")
+	if call["id"] != "c1" || call["name"] != "crop_image" {
+		t.Fatalf("tool_call = %v", call)
+	}
+	if err := h.conn.WriteJSON(map[string]any{"type": "tool_result", "id": "c1", "name": "crop_image", "result": map[string]any{"asset_id": "a2"}, "image": pngURL, "execMs": 12}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-h.session.responses:
+		fr := r.FunctionResponses[0]
+		if fr.ID != "c1" || fr.Name != "crop_image" || fr.Response["asset_id"] != "a2" {
+			t.Fatalf("function response = %+v", fr)
+		}
+		if len(fr.Parts) != 1 || fr.Parts[0].InlineData == nil {
+			t.Fatalf("function response Parts = %+v, want 1 inline image part", fr.Parts)
+		}
+		if fr.Parts[0].InlineData.MIMEType != "image/png" {
+			t.Errorf("inline part mime = %q, want image/png", fr.Parts[0].InlineData.MIMEType)
+		}
+		if string(fr.Parts[0].InlineData.Data) != "\x89PNG fake" {
+			t.Errorf("inline part data = %q, want %q", string(fr.Parts[0].InlineData.Data), "\x89PNG fake")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no tool response sent to Live")
+	}
+	timing := h.expect("tool_timing")
+	if timing["execMs"].(float64) != 12 {
+		t.Errorf("timing = %v", timing)
+	}
+	h.session.orderMu.Lock()
+	order := append([]string(nil), h.session.order...)
+	h.session.orderMu.Unlock()
+	for _, kind := range order {
+		if kind == "video" {
+			t.Errorf("send order = %v, did not expect a separate realtime video frame when inline Parts are used", order)
+		}
+	}
+}
+
+func TestBridge_ToolTimeoutAnswersWithError(t *testing.T) {
+	old := toolTimeout
+	toolTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { toolTimeout = old })
+	h := startHarness(t, setupMessage{Tools: []pageTool{cropTool()}})
+	h.session.recv <- &genai.LiveServerMessage{ToolCall: &genai.LiveServerToolCall{FunctionCalls: []*genai.FunctionCall{{ID: "c1", Name: "crop_image"}}}}
+	h.expect("tool_call")
+	cancel := h.expect("tool_cancel")
+	if cancel["reason"] != "timeout" {
+		t.Errorf("tool_cancel = %v", cancel)
+	}
+	select {
+	case r := <-h.session.responses:
+		if _, ok := r.FunctionResponses[0].Response["error"]; !ok {
+			t.Errorf("expected an error response, got %+v", r.FunctionResponses[0])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no timeout response")
+	}
+}
+
+func TestBridge_ModelCancellationForwardsAndDropsLateResult(t *testing.T) {
+	h := startHarness(t, setupMessage{Tools: []pageTool{cropTool()}})
+	h.session.recv <- &genai.LiveServerMessage{ToolCall: &genai.LiveServerToolCall{FunctionCalls: []*genai.FunctionCall{{ID: "c1", Name: "crop_image"}}}}
+	h.expect("tool_call")
+	h.session.recv <- &genai.LiveServerMessage{ToolCallCancellation: &genai.LiveServerToolCallCancellation{IDs: []string{"c1"}}}
+	if m := h.expect("tool_cancel"); m["reason"] != "model" {
+		t.Errorf("tool_cancel = %v", m)
+	}
+	_ = h.conn.WriteJSON(map[string]any{"type": "tool_result", "id": "c1", "result": map[string]any{}})
+	select {
+	case r := <-h.session.responses:
+		t.Fatalf("late result was forwarded: %+v", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestBridge_RejectsForeignOrigin(t *testing.T) {
+	bridge := &liveBridge{connector: &fakeConnector{session: newFakeSession(), configs: make(chan *genai.LiveConnectConfig, 1)}}
+	srv := httptest.NewServer(http.HandlerFunc(bridge.handle))
+	defer srv.Close()
+	_, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), http.Header{"Origin": {"https://evil.example"}})
+	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("foreign origin: err=%v resp=%v", err, resp)
+	}
+}
+
+func TestBuildLiveConfig_VertexVsGemini4V1Beta(t *testing.T) {
+	decls, _ := toolDeclarations([]pageTool{cropTool()})
+
+	vertex := (&liveBridge{backend: backendVertex, model: "gemini-3.8-live"}).buildLiveConfig("Puck", decls)
+	if vertex.ThinkingConfig != nil {
+		t.Errorf("vertex 3.8 ThinkingConfig = %+v, want nil", vertex.ThinkingConfig)
+	}
+	if vertex.SessionResumption != nil {
+		t.Errorf("vertex 3.8 SessionResumption = %+v, want nil", vertex.SessionResumption)
+	}
+	if len(vertex.InputAudioTranscription.LanguageCodes) != 1 || vertex.InputAudioTranscription.LanguageCodes[0] != "en-US" {
+		t.Errorf("vertex 3.8 InputAudioTranscription = %+v", vertex.InputAudioTranscription)
+	}
+
+	g4 := (&liveBridge{backend: backendGeminiAPI, model: "gemini-4-live"}).buildLiveConfig("Fola", decls)
+	if g4.ThinkingConfig == nil || g4.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelMinimal {
+		t.Errorf("gemini-4-live default ThinkingConfig = %+v, want MINIMAL", g4.ThinkingConfig)
+	}
+	if g4.SessionResumption == nil {
+		t.Error("gemini-4-live v1beta SessionResumption = nil, want non-nil")
+	}
+	if len(g4.InputAudioTranscription.LanguageCodes) != 0 || len(g4.OutputAudioTranscription.LanguageCodes) != 0 {
+		t.Errorf("gemini-4-live v1beta should omit LanguageCodes: in=%+v out=%+v", g4.InputAudioTranscription, g4.OutputAudioTranscription)
+	}
+	if g4.Proactivity != nil {
+		t.Errorf("gemini-4-live v1beta Proactivity = %+v, want nil", g4.Proactivity)
+	}
+	if g4.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName != "Fola" {
+		t.Errorf("voice = %q, want Fola", g4.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName)
+	}
+
+	g4Med := (&liveBridge{backend: backendGeminiAPI, model: "gemini-4-live", thinkingLevel: "medium"}).buildLiveConfig("Puck", decls)
+	if g4Med.ThinkingConfig == nil || g4Med.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelMedium {
+		t.Errorf("gemini-4-live medium ThinkingConfig = %+v, want MEDIUM", g4Med.ThinkingConfig)
+	}
+}
+
+func TestBridge_BYOKSetupAPIKeyAndPolicyEnforcement(t *testing.T) {
+	t.Run("byok_routes_client_key_to_ephemeral_connector", func(t *testing.T) {
+		const secretKey = "AIza-ws-byok-secret-123"
+		fs := newFakeSession()
+		cfgCh := make(chan *genai.LiveConnectConfig, 1)
+		keyCh := make(chan string, 1)
+		bridge := &liveBridge{
+			authMode:       authModeBYOK,
+			allowClientKey: true,
+			backend:        backendGeminiAPI,
+			model:          "gemini-4-live",
+			connectorForKey: func(k string) liveConnector {
+				keyCh <- k
+				return &fakeConnector{session: fs, configs: cfgCh}
+			},
+		}
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			bridge.handle(w, r)
+		}))
+		defer srv.Close()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}, APIKey: secretKey}); err != nil {
+			t.Fatalf("write setup: %v", err)
+		}
+		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var ready map[string]any
+		if err := ws.ReadJSON(&ready); err != nil || ready["type"] != "ready" {
+			t.Fatalf("ready = %+v (err=%v)", ready, err)
+		}
+		if ready["backend"] != backendGeminiAPI || ready["authMode"] != authModeBYOK {
+			t.Errorf("ready = %+v, want backend=gemini-api authMode=byok", ready)
+		}
+		_ = ws.Close()
+		<-done
+		if gotKey := <-keyCh; gotKey != secretKey {
+			t.Errorf("connectorForKey got %q, want %q", gotKey, secretKey)
+		}
+		if gotCfg := <-cfgCh; gotCfg == nil || gotCfg.SessionResumption == nil {
+			t.Errorf("expected Gemini API v1beta LiveConnectConfig, got %+v", gotCfg)
+		}
+	})
+
+	t.Run("byok_missing_key_closes_with_1007", func(t *testing.T) {
+		bridge := &liveBridge{authMode: authModeBYOK, allowClientKey: true, backend: backendGeminiAPI, model: "gemini-4-live"}
+		srv := httptest.NewServer(http.HandlerFunc(bridge.handle))
+		defer srv.Close()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = ws.Close() }()
+		_ = ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}})
+		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, err = ws.ReadMessage()
+		if !websocket.IsCloseError(err, websocket.CloseInvalidFramePayloadData) {
+			t.Errorf("missing key close err = %v, want 1007", err)
+		}
+	})
+
+	t.Run("vertex_mode_rejects_client_key_with_1008", func(t *testing.T) {
+		bridge := &liveBridge{
+			connector:      &fakeConnector{session: newFakeSession(), configs: make(chan *genai.LiveConnectConfig, 1)},
+			authMode:       authModeVertex,
+			allowClientKey: false,
+			backend:        backendVertex,
+			model:          "gemini-3.8-live",
+		}
+		srv := httptest.NewServer(http.HandlerFunc(bridge.handle))
+		defer srv.Close()
+
+		ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = ws.Close() }()
+		_ = ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}, APIKey: "AIza-disallowed"})
+		_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, err = ws.ReadMessage()
+		if !websocket.IsCloseError(err, websocket.ClosePolicyViolation) {
+			t.Errorf("disallowed key close err = %v, want 1008", err)
+		}
+	})
+}
+
+func TestLiveBridge_SetupReadDeadline(t *testing.T) {
+	prev := setupReadTimeout
+	setupReadTimeout = 60 * time.Millisecond
+	defer func() { setupReadTimeout = prev }()
+
+	bridge := &liveBridge{
+		connector: &fakeConnector{session: newFakeSession(), configs: make(chan *genai.LiveConnectConfig, 1)},
+		model:     "gemini-3.8-live",
+	}
+	srv := httptest.NewServer(http.HandlerFunc(bridge.handle))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = ws.Close() }()
+
+	// Never send setupMessage; server must close the socket once setupReadTimeout fires.
+	_ = ws.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := ws.ReadMessage(); err == nil {
+		t.Fatal("expected idle pre-setup websocket to be closed by setupReadTimeout")
+	}
+}
+
+func TestLiveBridge_SessionCapAndRelease(t *testing.T) {
+	sess := newFakeSession()
+	lim := newSessionLimiter(2, 1)
+	bridge := &liveBridge{
+		connector: &fakeConnector{session: sess, configs: make(chan *genai.LiveConnectConfig, 2)},
+		sessions:  lim,
+		model:     "gemini-3.8-live",
+	}
+	srv := httptest.NewServer(http.HandlerFunc(bridge.handle))
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	hdr1 := http.Header{"X-Forwarded-For": {"203.0.113.10"}}
+	ws1, _, err := websocket.DefaultDialer.Dial(wsURL, hdr1)
+	if err != nil {
+		t.Fatalf("dial 1: %v", err)
+	}
+	_ = ws1.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}})
+	var ready map[string]any
+	_ = ws1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := ws1.ReadJSON(&ready); err != nil {
+		t.Fatalf("ready 1: %v", err)
+	}
+
+	// Second concurrent session from same IP hits per-IP cap (429).
+	_, resp2, err := websocket.DefaultDialer.Dial(wsURL, hdr1)
+	if err == nil || resp2 == nil || resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("same-IP 2nd dial: err=%v resp=%v, want 429", err, resp2)
+	}
+
+	// Closing session 1 releases the slot so a subsequent dial succeeds.
+	_ = ws1.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ws3, resp3, err3 := websocket.DefaultDialer.Dial(wsURL, hdr1)
+		if err3 == nil {
+			_ = ws3.Close()
+			return
+		}
+		if resp3 != nil && resp3.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("unexpected retry status %d: %v", resp3.StatusCode, err3)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("session slot was not released after ws1 closed")
+}

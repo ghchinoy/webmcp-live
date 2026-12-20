@@ -1,0 +1,16 @@
+# Keep the build context small; dependencies and outputs are rebuilt in the image.
+node_modules
+frontend/node_modules
+frontend/dist
+frontend/.vitest
+frontend/__screenshots__
+/webmcp-live
+.env
+.env.*
+.deploy.env
+.deploy.*.env
+*.test
+.gcloudignore
+.git
+/scripts/
+.github/

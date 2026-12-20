@@ -1,0 +1,47 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// WebMCP x Gemini Live authentication boundaries: Enterprise Vertex AI vs. End-User BYOK.
+digraph webmcp_auth_modes {
+  label = "WebMCP × Gemini Live · authentication modes (WEBMCP_AUTH_MODE)";
+  rankdir = LR;
+  ranksep = 0.75;
+  nodesep = 0.45;
+
+  subgraph cluster_vertex_mode {
+    label = "WEBMCP_AUTH_MODE=vertex (Enterprise / IAP)";
+    class = "accent";
+
+    v_browser [label="Browser tab\n(no API key UI)", class="agent-teal"];
+    v_server  [label="Go server\nCloud Run + IAP\n(rejects client keys: 403 / 1008)", class="code"];
+    v_api     [label="Vertex AI v1beta1\nADC (GOOGLE_CLOUD_PROJECT)\ngemini-3.8-live · Nano Banana 2.1 / 3", class="external"];
+
+    v_browser -> v_server [label="/ws/live & /api/images/*", class="async", dir=both];
+    v_server  -> v_api    [label="Service Account ADC", class="primary code", dir=both];
+  }
+
+  subgraph cluster_byok_mode {
+    label = "WEBMCP_AUTH_MODE=byok (End-User API Key Only)";
+    class = "accent";
+
+    b_store   [label="IndexedDB\nwebmcp-live-keys\n(isolated from board)", class="store"];
+    b_browser [label="Browser tab\n(BYOK key panel)", class="agent-teal"];
+    b_server  [label="Go server\n(ignores server env creds;\nephemeral ClientPool per session)", class="emphasis code"];
+    b_api     [label="Gemini Developer API v1beta\ngemini-4-live · Nano Banana 2.1 / 3", class="external"];
+
+    b_store   -> b_browser [label="load / save / clear", class="muted", dir=both];
+    b_browser -> b_server  [label="WS setupMessage.apiKey\nREST X-Gemini-Api-Key", class="async", dir=both];
+    b_server  -> b_api     [label="User's GEMINI_API_KEY\n(never logged / no URL)", class="primary code", dir=both];
+  }
+}

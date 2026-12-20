@@ -1,0 +1,508 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Board } from './board';
+import {
+  context,
+  freshBoard,
+  pixel,
+  sharedFfmpeg,
+  testPng,
+} from './test-utils';
+import { nearestAspect, TOOLS } from './tools';
+
+const tool = (name: string) => TOOLS.find((t) => t.name === name)!;
+let board: Board;
+
+async function seed(width = 64, height = 48) {
+  board = await freshBoard();
+  return board.add({
+    mimeType: 'image/png',
+    blob: await testPng(width, height),
+    width,
+    height,
+    source: 'upload',
+    parents: [],
+  });
+}
+
+afterEach(async () => {
+  await board?.clear();
+  board?.close();
+});
+
+describe('tools (real ffmpeg.wasm)', () => {
+  it('crops the selected image by default and selects the result', async () => {
+    const src = await seed();
+    const out = await tool('crop_image').execute(
+      { left: 0, right: 0.5 },
+      context(board),
+    );
+    expect(out.result).toMatchObject({
+      width: 32,
+      height: 48,
+      parents: [src.id],
+      selected: true,
+    });
+    expect(board.selectedId).toBe(out.result.asset_id);
+    expect(await pixel(out.asset!.blob, 30, 10)).toEqual([255, 0, 0]);
+  });
+
+  it('rotates, filters, resizes and converts', async () => {
+    await seed();
+    const ctx = context(board);
+    expect(
+      (await tool('rotate_flip_image').execute({ rotate: 90 }, ctx)).result,
+    ).toMatchObject({ width: 48, height: 64 });
+    const gray = await tool('filter_image').execute(
+      { filter: 'grayscale' },
+      ctx,
+    );
+    const [r, g, b] = await pixel(gray.asset!.blob, 5, 5);
+    expect(Math.abs(r - g) + Math.abs(g - b)).toBeLessThan(6);
+    expect(
+      (await tool('resize_image').execute({ width: 24 }, ctx)).result,
+    ).toMatchObject({ width: 24, height: 32 });
+    expect(
+      (
+        await tool('convert_image').execute(
+          { format: 'jpeg', quality: 70 },
+          ctx,
+        )
+      ).result,
+    ).toMatchObject({ mime_type: 'image/jpeg' });
+    expect(
+      (
+        await tool('adjust_image').execute(
+          { brightness: 0.2, saturation: 1.5 },
+          ctx,
+        )
+      ).result.source,
+    ).toBe('adjust_image');
+  });
+
+  it('combines images and makes GIF and MP4 animations', async () => {
+    const a = await seed();
+    const b = await board.add({
+      mimeType: 'image/png',
+      blob: await testPng(48, 48),
+      width: 48,
+      height: 48,
+      source: 'upload',
+      parents: [],
+    });
+    const ctx = context(board);
+    const row = await tool('combine_images').execute(
+      { asset_ids: [a.id, b.id], layout: 'horizontal', cell_size: 128 },
+      ctx,
+    );
+    expect(row.result).toMatchObject({ height: 128, width: 128 + 170 });
+    const gif = await tool('make_animation').execute(
+      { asset_ids: [a.id, b.id], width: 128, seconds_per_frame: 0.2 },
+      ctx,
+    );
+    expect(gif.result).toMatchObject({
+      mime_type: 'image/gif',
+      kind: 'animation',
+    });
+    expect(gif.asset!.blob.size).toBeGreaterThan(100);
+    const mp4 = await tool('make_animation').execute(
+      {
+        asset_ids: [a.id, b.id],
+        format: 'mp4',
+        width: 128,
+        seconds_per_frame: 0.2,
+      },
+      ctx,
+    );
+    expect(mp4.result.mime_type).toBe('video/mp4');
+    const head = new Uint8Array(
+      await mp4.asset!.blob.slice(4, 8).arrayBuffer(),
+    );
+    expect(String.fromCharCode(...head)).toBe('ftyp');
+  });
+
+  it('draws text with canvas', async () => {
+    const src = await seed(400, 300);
+    const out = await tool('add_text').execute(
+      { text: 'Hello', position: 'center', color: 'yellow', size: 'large' },
+      context(board),
+    );
+    expect(out.result).toMatchObject({
+      width: 400,
+      height: 300,
+      parents: [src.id],
+    });
+  });
+
+  async function captionedJpeg() {
+    // generate_image (JPEG) + add_text: the combination that crashed the
+    // wasm mjpeg encoder on the deployed site.
+    board = await freshBoard();
+    const c = new OffscreenCanvas(896, 1200);
+    const g = c.getContext('2d')!;
+    g.fillStyle = '#c63';
+    g.fillRect(0, 0, 896, 1200);
+    const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
+    await board.add({
+      mimeType: 'image/jpeg',
+      blob,
+      width: 896,
+      height: 1200,
+      source: 'generate_image',
+      parents: [],
+    });
+    return (
+      await tool('add_text').execute(
+        { text: 'WIDOWS BAY', position: 'top', size: 'large' },
+        context(board),
+      )
+    ).asset!;
+  }
+
+  it('edits a captioned JPEG with ffmpeg (sepia, grayscale, saturation 0)', async () => {
+    await captionedJpeg();
+    sharedFfmpeg.cancel(); // first call on a fresh core, as on the deployed site
+    const ctx = context(board);
+    for (const [name, args] of [
+      ['filter_image', { filter: 'sepia' }],
+      ['filter_image', { filter: 'grayscale' }],
+      ['adjust_image', { saturation: 0 }],
+    ] as const) {
+      const out = await tool(name).execute({ ...args }, ctx);
+      expect(out.result).toMatchObject({
+        mime_type: 'image/jpeg',
+        width: 896,
+        height: 1200,
+      });
+    }
+  });
+
+  it('replaces a crashed ffmpeg worker so later calls still work', async () => {
+    const captioned = await captionedJpeg();
+    sharedFfmpeg.cancel(); // the trap shows up on a freshly loaded core
+    const restarts = sharedFfmpeg.restarts;
+    // Optimal Huffman tables on this image trap the wasm core.
+    const crash = sharedFfmpeg.run(
+      {
+        inputs: ['in.jpg'],
+        args: ['-i', 'in.jpg', '-frames:v', '1', '-q:v', '5', '-y', 'out.jpg'],
+        output: 'out.jpg',
+        mimeType: 'image/jpeg',
+      },
+      [captioned.blob],
+    );
+    await expect(crash).rejects.toThrow(
+      /ffmpeg crashed: .*memory access out of bounds/,
+    );
+    expect(sharedFfmpeg.restarts).toBe(restarts + 1);
+    const out = await tool('filter_image').execute(
+      { filter: 'grayscale' },
+      context(board),
+    );
+    expect(out.result.width).toBe(896);
+  });
+
+  it('reports actionable errors', async () => {
+    await seed();
+    await expect(
+      tool('crop_image').execute({ asset_id: 'nope' }, context(board)),
+    ).rejects.toThrow(/list_assets/);
+    await expect(
+      tool('filter_image').execute({ filter: 'drawtext=x' }, context(board)),
+    ).rejects.toThrow(/must be one of/);
+  });
+
+  it('cancels a running ffmpeg job', async () => {
+    const a = await seed(1024, 1024);
+    const ac = new AbortController();
+    const p = tool('make_animation').execute(
+      {
+        asset_ids: [a.id, a.id, a.id, a.id],
+        format: 'mp4',
+        width: 1280,
+        seconds_per_frame: 5,
+      },
+      context(board, undefined, ac.signal),
+    );
+    setTimeout(() => ac.abort(), 300);
+    await expect(p).rejects.toThrow();
+    // The runner recovers with a fresh worker.
+    expect(
+      (
+        await tool('rotate_flip_image').execute(
+          { asset_id: a.id, flip: 'vertical' },
+          context(board),
+        )
+      ).result.width,
+    ).toBe(1024);
+  });
+
+  it('calls the image API for generate and edit', async () => {
+    await seed();
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    const png = await testPng(32, 32);
+    const b64 = btoa(
+      String.fromCharCode(...new Uint8Array(await png.arrayBuffer())),
+    );
+    const fakeFetch = (async (url: string, init: RequestInit) => {
+      calls.push({ url, body: JSON.parse(init.body as string) });
+      return new Response(
+        JSON.stringify({
+          mime_type: 'image/png',
+          data: b64,
+          model: 'm',
+          millis: 7,
+        }),
+      );
+    }) as unknown as typeof fetch;
+    const gen = await tool('generate_image').execute(
+      { prompt: 'a fox', aspect_ratio: '16:9' },
+      context(board, fakeFetch),
+    );
+    expect(gen.result).toMatchObject({
+      source: 'generate_image',
+      prompt: 'a fox',
+      model_ms: 7,
+      width: 32,
+    });
+    const edit = await tool('edit_image').execute(
+      { instruction: 'night' },
+      context(board, fakeFetch),
+    );
+    expect(edit.result.parents).toEqual([gen.result.asset_id]);
+    expect(calls[0]).toEqual({
+      url: '/api/images/generate',
+      body: { prompt: 'a fox', aspect_ratio: '16:9', quality: 'fast' },
+    });
+    expect(String(calls[1].body.image)).toMatch(/^data:image\/png;base64,/);
+    expect(calls[1].body.quality).toBe('fast');
+    expect(gen.result).toMatchObject({ quality: 'fast', model: 'm' });
+    // quality "high" unlocks the extra ratios; fast rejects them with a hint.
+    await tool('generate_image').execute(
+      { prompt: 'a fox', aspect_ratio: '21:9', quality: 'high' },
+      context(board, fakeFetch),
+    );
+    expect(calls[2].body).toEqual({
+      prompt: 'a fox',
+      aspect_ratio: '21:9',
+      quality: 'high',
+    });
+    await expect(
+      tool('generate_image').execute(
+        { prompt: 'x', aspect_ratio: '21:9' },
+        context(board, fakeFetch),
+      ),
+    ).rejects.toThrow(/needs quality "high"/);
+    await expect(
+      tool('edit_image').execute(
+        { instruction: 'x', quality: 'gemini-3-pro-image' },
+        context(board, fakeFetch),
+      ),
+    ).rejects.toThrow(/quality must be one of fast, high/);
+    expect(calls).toHaveLength(3);
+    // The model and tier are stored with the asset (caption badge, redo).
+    expect(board.get(String(gen.result.asset_id))).toMatchObject({
+      model: 'm',
+      quality: 'fast',
+    });
+    expect(gen.result.quality).toBe('fast');
+
+    // Reference assets can be passed to generate_image and edit_image.
+    const refGen = await tool('generate_image').execute(
+      {
+        prompt: 'in this style',
+        reference_asset_ids: [String(gen.result.asset_id)],
+        quality: 'high',
+      },
+      context(board, fakeFetch),
+    );
+    expect(refGen.result.parents).toEqual([gen.result.asset_id]);
+    expect(Array.isArray(calls[3].body.images)).toBe(true);
+    expect((calls[3].body.images as string[])[0]).toMatch(
+      /^data:image\/png;base64,/,
+    );
+
+    const refEdit = await tool('edit_image').execute(
+      {
+        asset_id: gen.result.asset_id,
+        instruction: 'transfer palette',
+        reference_asset_ids: [String(edit.result.asset_id)],
+      },
+      context(board, fakeFetch),
+    );
+    expect(refEdit.result.parents).toEqual([
+      gen.result.asset_id,
+      edit.result.asset_id,
+    ]);
+    expect((calls[4].body.images as string[])[0]).toMatch(
+      /^data:image\/png;base64,/,
+    );
+  });
+
+  it('uploads images to the board via upload_image', async () => {
+    const pngBlob = await testPng(48, 36);
+    const file = new File([pngBlob], 'style-ref.png', { type: 'image/png' });
+    let gotPrompt: string | undefined;
+    const out = await tool('upload_image').execute(
+      { prompt: 'Pick a style reference photo' },
+      {
+        ...context(board),
+        pickFiles: async (p) => {
+          gotPrompt = p;
+          return [file];
+        },
+      },
+    );
+    expect(gotPrompt).toBe('Pick a style reference photo');
+    expect(out.result).toMatchObject({
+      source: 'upload',
+      width: 48,
+      height: 36,
+      count: 1,
+      selected: true,
+    });
+    expect(out.asset?.name).toBe('style-ref.png');
+  });
+});
+
+describe('board', () => {
+  it('persists assets in IndexedDB', async () => {
+    const a = await seed();
+    const name = (board as unknown as { dbName: string }).dbName;
+    board.close();
+    const { Board } = await import('./board');
+    const again = new Board(name);
+    await again.open();
+    expect(again.get(a.id)?.width).toBe(64);
+    expect(await (again.get(a.id)!.blob as Blob).arrayBuffer()).toBeInstanceOf(
+      ArrayBuffer,
+    );
+    await again.delete(a.id);
+    expect(again.list()).toHaveLength(0);
+    board = again;
+  });
+});
+
+describe('delete and undo', () => {
+  it('deletes, selects the neighbour, and restores in place', async () => {
+    board = await freshBoard();
+    const add = async (n: number) =>
+      board.add({
+        mimeType: 'image/png',
+        blob: await testPng(),
+        width: 64,
+        height: 48,
+        source: 'upload',
+        parents: [],
+        name: `t${n}`,
+      });
+    const [a, b, c] = [await add(0), await add(1), await add(2)];
+    board.select(b.id);
+    const events: { ids: string[]; sel: string | null }[] = [];
+    board.addEventListener('removed', (e) => {
+      const r = e as unknown as {
+        assets: { id: string }[];
+        selectedId: string | null;
+      };
+      events.push({ ids: r.assets.map((x) => x.id), sel: r.selectedId });
+    });
+    await board.delete(b.id);
+    expect(board.selectedId).toBe(c.id);
+    expect(events).toEqual([{ ids: [b.id], sel: b.id }]);
+    await board.restore([b], b.id);
+    expect(board.list().map((x) => x.id)).toEqual([a.id, b.id, c.id]);
+    expect(board.selectedId).toBe(b.id);
+    // Persisted: a fresh Board on the same database sees it.
+    const name = (board as unknown as { dbName: string }).dbName;
+    const { Board } = await import('./board');
+    const again = new Board(name);
+    await again.open();
+    expect(again.list().map((x) => x.id)).toEqual([a.id, b.id, c.id]);
+    again.close();
+  });
+
+  it('clear_board removes everything and can be undone; delete_asset says undo is available', async () => {
+    const src = await seed();
+    await board.add({
+      mimeType: 'image/png',
+      blob: await testPng(),
+      width: 64,
+      height: 48,
+      source: 'upload',
+      parents: [],
+    });
+    let removed: unknown[] = [];
+    board.addEventListener(
+      'removed',
+      (e) => (removed = (e as unknown as { assets: unknown[] }).assets),
+    );
+    const out = await tool('clear_board').execute({}, context(board));
+    expect(out.result).toEqual({ deleted: 2, undo_available: true });
+    expect(board.list()).toHaveLength(0);
+    await board.restore(removed as never[]);
+    expect(board.list()).toHaveLength(2);
+    expect(
+      (await tool('delete_asset').execute({ asset_id: src.id }, context(board)))
+        .result,
+    ).toMatchObject({ deleted: src.id, undo_available: true });
+    expect(tool('clear_board').consequential).toBe(true);
+  });
+});
+
+describe('nearestAspect', () => {
+  it('maps image sizes to the closest supported ratio', () => {
+    expect(nearestAspect(1024, 1024)).toBe('1:1');
+    expect(nearestAspect(896, 1200)).toBe('3:4');
+    expect(nearestAspect(848, 1264)).toBe('2:3');
+    expect(nearestAspect(1536, 2752)).toBe('9:16');
+    expect(nearestAspect(1344, 576)).toBe('21:9');
+  });
+});
+
+describe('WebMCP tool schema hygiene', () => {
+  it('gives every tool a title, bounded agent-agnostic description, and described input parameters', () => {
+    expect(TOOLS.length).toBeGreaterThan(0);
+    for (const t of TOOLS) {
+      expect((t.title ?? '').trim(), `${t.name} title`).not.toBe('');
+      expect(t.description.trim(), `${t.name} description`).not.toBe('');
+      expect(
+        [...t.description].length,
+        `${t.name} description length`,
+      ).toBeLessThanOrEqual(1024);
+      expect(t.description, `${t.name} leaks model name`).not.toMatch(
+        /nano banana/i,
+      );
+      expect(t.inputSchema.type, `${t.name} schema type`).toBe('object');
+      const props = (t.inputSchema.properties ?? {}) as Record<
+        string,
+        { description?: unknown }
+      >;
+      for (const [propName, prop] of Object.entries(props)) {
+        expect(
+          typeof prop.description === 'string' &&
+            prop.description.trim().length > 0,
+          `${t.name}.${propName} missing description`,
+        ).toBe(true);
+        expect(
+          String(prop.description),
+          `${t.name}.${propName} leaks model name`,
+        ).not.toMatch(/nano banana/i);
+      }
+    }
+  });
+});

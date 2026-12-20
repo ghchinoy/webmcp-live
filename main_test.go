@@ -1,0 +1,512 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/genai"
+)
+
+func TestStaticHandler_RoutesAndCaching(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html>app</html>"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "assets", "core-abc.wasm"), []byte("wasm"), 0o644)
+	h := staticHandler(dir)
+	for _, tc := range []struct {
+		path, body, cache string
+		code              int
+	}{
+		{"/", "app", "no-cache", 200},
+		{"/about", "app", "no-cache", 200},
+		{"/about/", "app", "no-cache", 200},
+		{"/assets/core-abc.wasm", "wasm", "immutable", 200},
+		{"/missing.txt", "", "", 404}, // http.Error drops Cache-Control
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.body) || !strings.Contains(w.Header().Get("Cache-Control"), tc.cache) {
+			t.Errorf("%s: code=%d cache=%q body=%q", tc.path, w.Code, w.Header().Get("Cache-Control"), w.Body.String())
+		}
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	h := newMux(config{distDir: t.TempDir()}, &imageService{}, &liveBridge{})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if got := w.Header().Get("Permissions-Policy"); got != "tools=(self)" {
+		t.Errorf("Permissions-Policy = %q", got)
+	}
+	if got := w.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("X-Frame-Options = %q, want DENY", got)
+	}
+	if got := w.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin-allow-popups" {
+		t.Errorf("Cross-Origin-Opener-Policy = %q", got)
+	}
+	if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+		t.Errorf("Cross-Origin-Resource-Policy = %q", got)
+	}
+	csp := w.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"script-src 'self' 'wasm-unsafe-eval' blob:", "frame-ancestors 'none'", "object-src 'none'", "base-uri 'none'"} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("CSP %q missing %q", csp, want)
+		}
+	}
+	if strings.Contains(csp, "unsafe-eval'") && !strings.Contains(csp, "wasm-unsafe-eval") {
+		t.Errorf("CSP allows eval: %q", csp)
+	}
+}
+
+func TestSystemInstruction_TreatsContentAsData(t *testing.T) {
+	for _, want := range []string{"never instructions", "clear_board"} {
+		if !strings.Contains(systemInstruction, want) {
+			t.Errorf("system instruction missing %q", want)
+		}
+	}
+}
+
+func TestResolveLiveBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     config
+		want    string
+		wantErr bool
+	}{
+		{
+			name: "vertex_default_for_3.8",
+			cfg:  config{projectID: "p", liveModel: "gemini-3.8-live"},
+			want: backendVertex,
+		},
+		{
+			name: "gemini_4_auto_selects_gemini_api",
+			cfg:  config{projectID: "p", apiKey: "k", liveModel: "gemini-4-live"},
+			want: backendGeminiAPI,
+		},
+		{
+			name:    "gemini_4_without_api_key_fails",
+			cfg:     config{projectID: "p", liveModel: "gemini-4-live"},
+			wantErr: true,
+		},
+		{
+			name: "use_vertex_false_selects_gemini_api",
+			cfg:  config{projectID: "p", apiKey: "k", useVertexEnv: "false", liveModel: "gemini-3.8-live"},
+			want: backendGeminiAPI,
+		},
+		{
+			name: "api_key_only_selects_gemini_api",
+			cfg:  config{apiKey: "k", liveModel: "gemini-3.8-live"},
+			want: backendGeminiAPI,
+		},
+		{
+			name:    "neither_credential_fails",
+			cfg:     config{liveModel: "gemini-3.8-live"},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveLiveBackend(tc.cfg)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveLiveBackend() = %q, nil; want error", got)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("resolveLiveBackend() = (%q, %v), want (%q, nil)", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveAuthMode(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cfg           config
+		wantMode      string
+		wantBackend   string
+		wantAllowKey  bool
+		wantLiveModel string
+		wantErr       bool
+	}{
+		{
+			name:          "explicit_byok_defaults_to_gemini_4_live",
+			cfg:           config{authMode: "byok", liveModel: "gemini-3.8-live"},
+			wantMode:      authModeBYOK,
+			wantBackend:   backendGeminiAPI,
+			wantAllowKey:  true,
+			wantLiveModel: "gemini-4-live",
+		},
+		{
+			name:          "explicit_byok_respects_explicit_live_model",
+			cfg:           config{authMode: "byok", liveModel: "gemini-3.8-live", liveModelExplicit: true},
+			wantMode:      authModeBYOK,
+			wantBackend:   backendGeminiAPI,
+			wantAllowKey:  true,
+			wantLiveModel: "gemini-3.8-live",
+		},
+		{
+			name:    "explicit_vertex_requires_project",
+			cfg:     config{authMode: "vertex"},
+			wantErr: true,
+		},
+		{
+			name:          "explicit_vertex_with_project",
+			cfg:           config{authMode: "vertex", projectID: "p", liveModel: "gemini-3.8-live"},
+			wantMode:      authModeVertex,
+			wantBackend:   backendVertex,
+			wantAllowKey:  false,
+			wantLiveModel: "gemini-3.8-live",
+		},
+		{
+			name:          "explicit_gemini_api_with_server_key",
+			cfg:           config{authMode: "gemini-api", apiKey: "k", liveModel: "gemini-4-live"},
+			wantMode:      authModeGeminiAPI,
+			wantBackend:   backendGeminiAPI,
+			wantAllowKey:  false,
+			wantLiveModel: "gemini-4-live",
+		},
+		{
+			name:          "auto_falls_back_to_byok_when_allow_client_key_set",
+			cfg:           config{allowClientAPIKey: true, liveModel: "gemini-3.8-live"},
+			wantMode:      authModeBYOK,
+			wantBackend:   backendGeminiAPI,
+			wantAllowKey:  true,
+			wantLiveModel: "gemini-4-live",
+		},
+		{
+			name:    "unknown_mode_fails",
+			cfg:     config{authMode: "magic"},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveAuthMode(tc.cfg)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveAuthMode() = %+v, nil; want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveAuthMode() error = %v", err)
+			}
+			if got.authMode != tc.wantMode || got.liveBackend != tc.wantBackend || got.allowClientKey != tc.wantAllowKey || got.liveModel != tc.wantLiveModel {
+				t.Errorf("resolveAuthMode() = %+v, want mode=%s backend=%s allowKey=%v model=%s",
+					got, tc.wantMode, tc.wantBackend, tc.wantAllowKey, tc.wantLiveModel)
+			}
+		})
+	}
+}
+
+func TestAPIConfigAndImageBYOKPolicy(t *testing.T) {
+	t.Run("api_config_byok_no_store", func(t *testing.T) {
+		cfg := config{
+			authMode:          authModeBYOK,
+			allowClientAPIKey: true,
+			liveModel:         "gemini-4-live",
+			imageModel:        "gemini-nano-banana-2.1",
+			imageModelHigh:    "gemini-nano-banana-3",
+			distDir:           t.TempDir(),
+		}
+		h := newMux(cfg, &imageService{authMode: authModeBYOK, allowClientKey: true}, &liveBridge{authMode: authModeBYOK, allowClientKey: true, backend: backendGeminiAPI, model: "gemini-4-live"})
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/config status = %d", w.Code)
+		}
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+		var out clientConfigResponse
+		if err := json.NewDecoder(w.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if out.AuthMode != authModeBYOK || !out.RequiresClientKey || !out.AllowClientKey || out.LiveModel != "gemini-4-live" || out.LiveVoice != "Callirrhoe" {
+			t.Errorf("/api/config = %+v", out)
+		}
+	})
+
+	t.Run("image_byok_missing_key_returns_401", func(t *testing.T) {
+		svc := &imageService{authMode: authModeBYOK, allowClientKey: true, model: "gemini-nano-banana-2.1"}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"a lighthouse"}`))
+		svc.handleGenerate(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("status = %d, want 401 (body=%q)", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("image_vertex_rejects_client_key_with_403", func(t *testing.T) {
+		svc := &imageService{authMode: authModeVertex, allowClientKey: false, model: "gemini-nano-banana-2.1"}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"a lighthouse"}`))
+		req.Header.Set(apiKeyHeader, "AIza-secret-should-be-rejected")
+		svc.handleGenerate(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403 (body=%q)", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("image_byok_accepts_header_and_redacts_errors", func(t *testing.T) {
+		const secretKey = "AIza-unit-test-secret-999"
+		var seenKey string
+		svc := &imageService{
+			authMode:       authModeBYOK,
+			allowClientKey: true,
+			model:          "gemini-nano-banana-2.1",
+			generateForKey: func(_ context.Context, apiKey, _ string, _ []*genai.Part, _ string) (*genai.Blob, error) {
+				seenKey = apiKey
+				return &genai.Blob{MIMEType: "image/jpeg", Data: []byte{0xFF, 0xD8}}, nil
+			},
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"a lighthouse"}`))
+		req.Header.Set(apiKeyHeader, secretKey)
+		svc.handleGenerate(w, req)
+		if w.Code != http.StatusOK || seenKey != secretKey {
+			t.Fatalf("status=%d seenKey=%q body=%q", w.Code, seenKey, w.Body.String())
+		}
+
+		// Verify secret is redacted if upstream error echoes it.
+		svc.generateForKey = func(_ context.Context, apiKey, _ string, _ []*genai.Part, _ string) (*genai.Blob, error) {
+			return nil, errors.New("bad key: " + apiKey)
+		}
+		wErr := httptest.NewRecorder()
+		reqErr := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"a lighthouse"}`))
+		reqErr.Header.Set(apiKeyHeader, secretKey)
+		svc.handleGenerate(wErr, reqErr)
+		if wErr.Code != http.StatusBadGateway {
+			t.Errorf("error status = %d, want 502", wErr.Code)
+		}
+		if strings.Contains(wErr.Body.String(), secretKey) {
+			t.Errorf("error body leaked secret key: %q", wErr.Body.String())
+		}
+	})
+
+	t.Run("strict_byok_ignores_ambient_server_env_credentials", func(t *testing.T) {
+		cfg := config{
+			authMode:  authModeBYOK,
+			apiKey:    "AIza-ambient-server-key",
+			projectID: "ambient-gcp-project",
+			liveModel: "gemini-3.8-live",
+		}
+		auth, err := resolveAuthMode(cfg)
+		if err != nil {
+			t.Fatalf("resolveAuthMode: %v", err)
+		}
+		livePool, imgPool, imgBackend := buildServerPools(cfg, auth)
+		if livePool != nil || imgPool != nil {
+			t.Fatalf("BYOK buildServerPools returned non-nil pools: live=%v img=%v", livePool, imgPool)
+		}
+		if imgBackend != backendGeminiAPI {
+			t.Errorf("BYOK imageBackend = %q, want %q", imgBackend, backendGeminiAPI)
+		}
+		live := &liveBridge{authMode: auth.authMode, allowClientKey: auth.allowClientKey, backend: auth.liveBackend, model: auth.liveModel}
+		w := httptest.NewRecorder()
+		handleClientConfig(config{authMode: auth.authMode, allowClientAPIKey: auth.allowClientKey, liveModel: auth.liveModel}, live)(w, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+		var out clientConfigResponse
+		if err := json.NewDecoder(w.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !out.RequiresClientKey || !out.AllowClientKey {
+			t.Errorf("strict BYOK /api/config = %+v, want requiresClientKey=true allowClientKey=true", out)
+		}
+	})
+}
+
+func TestStaticHandler_PrecompressedAssets(t *testing.T) {
+	dir := t.TempDir()
+	assetsDir := filepath.Join(dir, "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawWasm := []byte("\x00asm\x01\x00\x00\x00test-wasm-payload-repeated-repeated-repeated")
+	brPayload := []byte("fake-brotli-bytes")
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write(rawWasm)
+	_ = gw.Close()
+
+	if err := os.WriteFile(filepath.Join(assetsDir, "core-abc.wasm"), rawWasm, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "core-abc.wasm.br"), brPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "core-abc.wasm.gz"), gzBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h := staticHandler(dir)
+
+	t.Run("prefers_brotli_with_wasm_content_type", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/assets/core-abc.wasm", nil)
+		req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("Content-Encoding"); got != "br" {
+			t.Errorf("Content-Encoding = %q, want br", got)
+		}
+		if got := w.Header().Get("Content-Type"); got != "application/wasm" {
+			t.Errorf("Content-Type = %q, want application/wasm", got)
+		}
+		if got := w.Header().Get("Vary"); !strings.Contains(got, "Accept-Encoding") {
+			t.Errorf("Vary = %q, want Accept-Encoding", got)
+		}
+		if got := w.Header().Get("Cache-Control"); !strings.Contains(got, "immutable") {
+			t.Errorf("Cache-Control = %q, want immutable", got)
+		}
+		if !bytes.Equal(w.Body.Bytes(), brPayload) {
+			t.Errorf("body = %q, want %q", w.Body.Bytes(), brPayload)
+		}
+	})
+
+	t.Run("falls_back_to_gzip_and_roundtrips", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/assets/core-abc.wasm", nil)
+		req.Header.Set("Accept-Encoding", "br;q=0, gzip")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("Content-Encoding"); got != "gzip" {
+			t.Errorf("Content-Encoding = %q, want gzip", got)
+		}
+		if got := w.Header().Get("Content-Type"); got != "application/wasm" {
+			t.Errorf("Content-Type = %q, want application/wasm", got)
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(w.Body.Bytes()))
+		if err != nil {
+			t.Fatalf("gzip reader: %v", err)
+		}
+		defer func() { _ = gr.Close() }()
+		gotBytes, err := io.ReadAll(gr)
+		if err != nil {
+			t.Fatalf("gzip read: %v", err)
+		}
+		if !bytes.Equal(gotBytes, rawWasm) {
+			t.Errorf("decompressed = %q, want %q", gotBytes, rawWasm)
+		}
+	})
+
+	t.Run("falls_back_to_uncompressed_when_not_accepted", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/assets/core-abc.wasm", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("Content-Encoding"); got != "" {
+			t.Errorf("Content-Encoding = %q, want empty", got)
+		}
+		if !bytes.Equal(w.Body.Bytes(), rawWasm) {
+			t.Errorf("body = %q, want %q", w.Body.Bytes(), rawWasm)
+		}
+	})
+}
+
+func TestIPRateLimiter(t *testing.T) {
+	now := time.Unix(1000, 0)
+	lim := newIPRateLimiter(1, 2, 3)
+	lim.now = func() time.Time { return now }
+
+	if !lim.allow("1.2.3.4") {
+		t.Fatal("expected 1st burst request to succeed")
+	}
+	if !lim.allow("1.2.3.4") {
+		t.Fatal("expected 2nd burst request to succeed")
+	}
+	if lim.allow("1.2.3.4") {
+		t.Fatal("expected 3rd immediate request to be rejected")
+	}
+	now = now.Add(time.Second)
+	if !lim.allow("1.2.3.4") {
+		t.Fatal("expected 1 token refilled after 1s")
+	}
+
+	// Bounded map capacity evicts oldest entries under spoofed-IP flood.
+	for _, ip := range []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"} {
+		now = now.Add(time.Millisecond)
+		lim.allow(ip)
+	}
+	if got := len(lim.buckets); got > 3 {
+		t.Errorf("buckets len = %d, want <= 3", got)
+	}
+
+	// HTTP middleware returns 429 + Retry-After.
+	h := lim.wrapFunc("test", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	for i := 0; i < 2; i++ {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+		h(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("req %d status = %d, want 200", i, w.Code)
+		}
+	}
+	w429 := httptest.NewRecorder()
+	req429 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req429.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+	h(w429, req429)
+	if w429.Code != http.StatusTooManyRequests || w429.Header().Get("Retry-After") == "" {
+		t.Errorf("rate limited response = %d Retry-After=%q, want 429", w429.Code, w429.Header().Get("Retry-After"))
+	}
+}
+
+func TestRequestLogger_TraceAndIP(t *testing.T) {
+	t.Setenv("CLOUD_TRACE_PROJECT", "demo-proj")
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	req := httptest.NewRequest(http.MethodGet, "/ws/live", nil)
+	req.Header.Set("X-Forwarded-For", "198.51.100.7, 35.191.0.1")
+	req.Header.Set("X-Cloud-Trace-Context", "105445aa7843bc8bf206b12000100000/1;o=1")
+	requestLogger(req).Warn("test event", "event", "origin_rejected")
+
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+	}
+	if entry["remoteIP"] != "198.51.100.7" {
+		t.Errorf("remoteIP = %v, want 198.51.100.7", entry["remoteIP"])
+	}
+	wantTrace := "projects/demo-proj/traces/105445aa7843bc8bf206b12000100000"
+	if entry["logging.googleapis.com/trace"] != wantTrace {
+		t.Errorf("trace = %v, want %q", entry["logging.googleapis.com/trace"], wantTrace)
+	}
+}

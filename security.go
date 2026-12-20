@@ -1,0 +1,280 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ghchinoy/livebridge"
+)
+
+const (
+	defaultMaxRateLimitEntries = 4096
+	staleBucketAge             = 5 * time.Minute
+	defaultMaxTotalSessions    = 20
+	defaultMaxSessionsPerIP    = 2
+)
+
+var originPolicy = livebridge.NewOriginPolicyFromEnv()
+
+// allowOrigin accepts same-origin requests, requests without a cross-site
+// Sec-Fetch-Site header, ALLOWED_ORIGINS entries, and loopback pages talking to
+// a loopback server (Vite dev server).
+func allowOrigin(r *http.Request) bool {
+	return originPolicy.Allows(r)
+}
+
+func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !allowOrigin(r) {
+			requestLogger(r).Warn("origin rejected",
+				"event", "origin_rejected",
+				"origin", r.Header.Get("Origin"),
+				"host", r.Host,
+			)
+			http.Error(w, "Origin not allowed", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// clientIP extracts the caller IP, preferring the first entry in
+// X-Forwarded-For (set by Cloud Run / Google Frontend) and falling back to
+// RemoteAddr.
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		first, _, _ := strings.Cut(xff, ",")
+		first = strings.TrimSpace(first)
+		if ip := net.ParseIP(first); ip != nil {
+			return ip.String()
+		}
+		if first != "" {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// requestLogger returns a slog.Logger enriched with remoteIP, path, and Cloud
+// Trace correlation fields extracted from X-Cloud-Trace-Context when present.
+func requestLogger(r *http.Request) *slog.Logger {
+	attrs := []any{
+		"remoteIP", clientIP(r),
+		"path", r.URL.Path,
+	}
+	if traceHeader := strings.TrimSpace(r.Header.Get("X-Cloud-Trace-Context")); traceHeader != "" {
+		traceID, _, _ := strings.Cut(traceHeader, "/")
+		traceID = strings.TrimSpace(traceID)
+		if traceID != "" {
+			proj := traceProjectID()
+			if proj != "" {
+				attrs = append(attrs, "logging.googleapis.com/trace", "projects/"+proj+"/traces/"+traceID)
+			} else {
+				attrs = append(attrs, "traceId", traceID)
+			}
+		}
+	}
+	return slog.Default().With(attrs...)
+}
+
+func traceProjectID() string {
+	if p := strings.TrimSpace(os.Getenv("CLOUD_TRACE_PROJECT")); p != "" {
+		return p
+	}
+	return strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT"))
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+// ipRateLimiter is a zero-dependency bounded per-IP token bucket limiter.
+// Bounded capacity prevents spoofed-IP floods from exhausting container memory.
+type ipRateLimiter struct {
+	mu           sync.Mutex
+	refillPerSec float64
+	burst        float64
+	maxEntries   int
+	now          func() time.Time
+	buckets      map[string]*tokenBucket
+}
+
+func newIPRateLimiter(refillPerSec, burst float64, maxEntries int) *ipRateLimiter {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxRateLimitEntries
+	}
+	return &ipRateLimiter{
+		refillPerSec: refillPerSec,
+		burst:        burst,
+		maxEntries:   maxEntries,
+		now:          time.Now,
+		buckets:      make(map[string]*tokenBucket),
+	}
+}
+
+func (l *ipRateLimiter) allow(ip string) bool {
+	if l == nil || l.burst <= 0 {
+		return true
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, ok := l.buckets[ip]
+	if !ok {
+		if len(l.buckets) >= l.maxEntries {
+			l.evictLocked(now)
+		}
+		l.buckets[ip] = &tokenBucket{tokens: l.burst - 1, last: now}
+		return true
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * l.refillPerSec
+		if b.tokens > l.burst {
+			b.tokens = l.burst
+		}
+		b.last = now
+	}
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+func (l *ipRateLimiter) evictLocked(now time.Time) {
+	cutoff := now.Add(-staleBucketAge)
+	for k, b := range l.buckets {
+		if b.last.Before(cutoff) {
+			delete(l.buckets, k)
+		}
+	}
+	if len(l.buckets) < l.maxEntries {
+		return
+	}
+	// Still at capacity: drop the single oldest entry.
+	var oldestKey string
+	var oldestTime time.Time
+	for k, b := range l.buckets {
+		if oldestKey == "" || b.last.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = b.last
+		}
+	}
+	if oldestKey != "" {
+		delete(l.buckets, oldestKey)
+	}
+}
+
+func (l *ipRateLimiter) wrap(bucketName string, next http.Handler) http.Handler {
+	if l == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !l.allow(clientIP(r)) {
+			requestLogger(r).Warn("rate limit exceeded",
+				"event", "rate_limited",
+				"bucket", bucketName,
+			)
+			w.Header().Set("Retry-After", "5")
+			http.Error(w, "Too many requests; please retry shortly", http.StatusTooManyRequests)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (l *ipRateLimiter) wrapFunc(bucketName string, next http.HandlerFunc) http.HandlerFunc {
+	return l.wrap(bucketName, next).ServeHTTP
+}
+
+// sessionLimiter enforces concurrent Live WebSocket caps per instance and per IP.
+type sessionLimiter struct {
+	mu       sync.Mutex
+	maxTotal int
+	maxPerIP int
+	total    int
+	byIP     map[string]int
+}
+
+func newSessionLimiter(maxTotal, maxPerIP int) *sessionLimiter {
+	if maxTotal <= 0 {
+		maxTotal = defaultMaxTotalSessions
+	}
+	if maxPerIP <= 0 {
+		maxPerIP = defaultMaxSessionsPerIP
+	}
+	return &sessionLimiter{
+		maxTotal: maxTotal,
+		maxPerIP: maxPerIP,
+		byIP:     make(map[string]int),
+	}
+}
+
+func (s *sessionLimiter) acquire(ip string) (active int, reason string, ok bool) {
+	if s == nil {
+		return 0, "", true
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.total >= s.maxTotal {
+		return s.total, "instance_cap", false
+	}
+	if s.byIP[ip] >= s.maxPerIP {
+		return s.total, "ip_cap", false
+	}
+	s.total++
+	s.byIP[ip]++
+	return s.total, "", true
+}
+
+func (s *sessionLimiter) release(ip string) int {
+	if s == nil {
+		return 0
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.total > 0 {
+		s.total--
+	}
+	if n := s.byIP[ip]; n <= 1 {
+		delete(s.byIP, ip)
+	} else {
+		s.byIP[ip] = n - 1
+	}
+	return s.total
+}

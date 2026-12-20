@@ -1,0 +1,68 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// WebMCP x Gemini Live Studio architecture: browser tab, Go bridge, and Gemini API.
+digraph webmcp_architecture {
+  label = "WebMCP × Gemini Live · studio architecture & tool loop";
+  rankdir = LR;
+  ranksep = 0.7;
+  nodesep = 0.45;
+  newrank = true;
+
+  subgraph cluster_browser {
+    label = "Browser tab";
+    class = "accent";
+
+    mc     [label="document.modelContext", class="primary code"];
+    reg    [label="registry.ts\n(WebMCP + fallback)", class="emphasis code"];
+    client [label="live-client.ts\n(mic PCM + dispatch)", class="agent-teal"];
+
+    board  [label="IndexedDB board\n(assets + undo)", class="store"];
+    ffmpeg [label="ffmpeg.wasm\nOffscreenCanvas", class="code muted"];
+    tools  [label="tools.ts\n(17 tools)", class="code"];
+
+    {rank=same; mc; board; ffmpeg;}
+    {rank=same; reg; tools;}
+  }
+
+  subgraph cluster_server {
+    label = "Go server (Cloud Run / local)";
+
+    ws  [label="/ws/live\n(allowlist + bridge)", class="code"];
+    img [label="/api/images/*\n(fast / high tiers)", class="code"];
+
+    {rank=same; ws; img;}
+  }
+
+  subgraph cluster_vertex {
+    label = "Gemini API (Vertex AI / Developer API)";
+
+    live   [label="gemini-3.8-live / gemini-4-live\n(voice + toolCall)", class="external"];
+    models [label="Nano Banana 2.1\nNano Banana 3", class="external"];
+
+    {rank=same; live; models;}
+  }
+
+  mc     -> reg    [dir=back, label="getTools\nexecuteTool", class="code"];
+  reg    -> client [dir=back, label="discover &\nrun tools"];
+  mc     -> tools  [dir=back, label="registerTool", class="primary code"];
+  board  -> tools  [dir=back, label="asset_id", class="muted", dir=both];
+  ffmpeg -> tools  [dir=back, label="local edits", class="muted"];
+
+  client -> ws     [label="tool_call / tool_result\n(inline image)", class="async", dir=both];
+  tools  -> img    [label="POST generate / edit", class="async"];
+
+  ws     -> live   [label="FunctionDecl\nFunctionResponse.Parts", class="async", dir=both];
+  img    -> models [label="GenerateContent", class="async"];
+}

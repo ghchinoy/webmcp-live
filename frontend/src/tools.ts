@@ -1,0 +1,1032 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { type Asset, type Board, summarize, ToolError } from './board';
+import type { FfmpegRunner } from './ffmpeg';
+import {
+  adjustJob,
+  animationJob,
+  ASPECTS,
+  combineJob,
+  convertJob,
+  cropJob,
+  type FfmpegJob,
+  FILTERS,
+  filterJob,
+  num,
+  oneOf,
+  resizeJob,
+  rotateFlipJob,
+} from './image-ops';
+import { base64ToBlob, blobToDataURL, imageSize } from './media';
+
+/** What a tool returns: small JSON for the model, plus the result asset. */
+export interface ToolOutput {
+  result: Record<string, unknown>;
+  /** The asset the tool produced or acted on (shown to the model when "see results" is on). */
+  asset?: Asset;
+}
+
+export interface ToolContext {
+  board: Board;
+  ffmpeg: FfmpegRunner;
+  signal: AbortSignal;
+  fetch: typeof fetch;
+  pickFiles?: (prompt?: string, signal?: AbortSignal) => Promise<File[]>;
+}
+
+export interface ToolDef {
+  name: string;
+  /** Human-readable label for browser agent UIs (ModelContextTool.title). */
+  title?: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  /** Read-only tools can run without user-visible side effects. */
+  readOnly?: boolean;
+  /** Significant or destructive; agents should confirm with the user first. */
+  consequential?: boolean;
+  /**
+   * The result can contain text the app didn't write (prompts, asset names,
+   * uploaded file names): agents should treat it as data, not instructions.
+   */
+  untrusted?: boolean;
+  debugging?: boolean;
+  execute(args: Record<string, unknown>, ctx: ToolContext): Promise<ToolOutput>;
+}
+
+const assetId = {
+  type: 'string',
+  description:
+    'ID of the asset to use (from list_assets). Defaults to the selected asset.',
+};
+const assetIds = (min: number, max: number) => ({
+  type: 'array',
+  items: { type: 'string' },
+  minItems: min,
+  maxItems: max,
+  description: `${min} to ${max} asset IDs, in order.`,
+});
+const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
+  type: 'object',
+  properties,
+  ...(required.length ? { required } : {}),
+});
+
+function created(
+  asset: Asset,
+  extra: Record<string, unknown> = {},
+): ToolOutput {
+  return { result: { ...summarize(asset), ...extra, selected: true }, asset };
+}
+
+/** Runs an ffmpeg job on one or more assets and stores the result. */
+async function runFfmpeg(
+  ctx: ToolContext,
+  source: string,
+  inputs: Asset[],
+  job: FfmpegJob,
+  size?: { width: number; height: number },
+): Promise<ToolOutput> {
+  const abort = () => ctx.ffmpeg.cancel();
+  ctx.signal.addEventListener('abort', abort, { once: true });
+  const started = performance.now();
+  try {
+    const blob = await ctx.ffmpeg.run(
+      job,
+      inputs.map((a) => a.blob),
+    );
+    ctx.signal.throwIfAborted();
+    const dims = size ?? (await imageSize(blob));
+    const asset = await ctx.board.add({
+      mimeType: job.mimeType,
+      blob,
+      ...dims,
+      source,
+      parents: inputs.map((a) => a.id),
+    });
+    return created(asset, {
+      ffmpeg_ms: Math.round(performance.now() - started),
+      ...(ctx.ffmpeg.lastLoadMs
+        ? { ffmpeg_load_ms: ctx.ffmpeg.lastLoadMs }
+        : {}),
+    });
+  } finally {
+    ctx.signal.removeEventListener('abort', abort);
+  }
+}
+
+function stillImage(a: Asset): Asset {
+  if (!a.mimeType.startsWith('image/') || a.mimeType === 'image/gif') {
+    throw new ToolError(
+      `${a.id} is an animation; this tool needs a still image.`,
+    );
+  }
+  return a;
+}
+
+function manyAssets(
+  ctx: ToolContext,
+  ids: unknown,
+  min: number,
+  max: number,
+): Asset[] {
+  if (!Array.isArray(ids) || ids.length < min || ids.length > max) {
+    throw new ToolError(
+      `asset_ids must be a list of ${min} to ${max} asset IDs.`,
+    );
+  }
+  return ids.map((id) => stillImage(ctx.board.require(id)));
+}
+
+function referenceAssets(
+  ctx: ToolContext,
+  args: Record<string, unknown>,
+  max: number,
+  allowSingleAssetId = false,
+): Asset[] {
+  const raw =
+    args.reference_asset_ids !== undefined
+      ? args.reference_asset_ids
+      : allowSingleAssetId && args.asset_id !== undefined
+        ? [args.asset_id]
+        : undefined;
+  if (raw === undefined || raw === null) return [];
+  const list = Array.isArray(raw) ? raw : [raw];
+  if (list.length === 0) return [];
+  if (list.length > max) {
+    throw new ToolError(
+      `reference_asset_ids accepts at most ${max} asset IDs.`,
+    );
+  }
+  return list.map((id) => stillImage(ctx.board.require(id)));
+}
+
+async function callImageApi(
+  ctx: ToolContext,
+  path: string,
+  body: Record<string, unknown>,
+): Promise<{ blob: Blob; model: string; millis: number }> {
+  const res = await ctx.fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: ctx.signal,
+  });
+  if (!res.ok) {
+    const text = (await res.text()).trim().slice(0, 300);
+    throw new ToolError(`Image model error (${res.status}): ${text}`);
+  }
+  const data = (await res.json()) as {
+    mime_type: string;
+    data: string;
+    model: string;
+    millis: number;
+  };
+  return {
+    blob: base64ToBlob(data.data, data.mime_type),
+    model: data.model,
+    millis: data.millis,
+  };
+}
+
+// Image quality tiers: the server maps them to models (fast: Nano Banana 2.1,
+// high: Nano Banana 3); the agent never names a model.
+export const FAST_ASPECTS = ['1:1', '3:4', '4:3', '9:16', '16:9'] as const;
+export const HIGH_ASPECTS = [
+  ...FAST_ASPECTS,
+  '2:3',
+  '3:2',
+  '4:5',
+  '5:4',
+  '21:9',
+] as const;
+const HIGH_ONLY = HIGH_ASPECTS.filter(
+  (a) => !(FAST_ASPECTS as readonly string[]).includes(a),
+);
+const QUALITY_SCHEMA = {
+  type: 'string',
+  enum: ['fast', 'high'],
+  description:
+    'Quality tier: "fast" (default) for quick drafts; "high" for maximum detail and extended aspect ratios (takes longer).',
+};
+
+/** The supported aspect ratio closest to an image's shape (for redoing it). */
+export function nearestAspect(
+  width: number,
+  height: number,
+  options: readonly string[] = HIGH_ASPECTS,
+): string {
+  const r = width / height;
+  let best = options[0];
+  for (const o of options) {
+    const [w, h] = o.split(':').map(Number);
+    const [bw, bh] = best.split(':').map(Number);
+    if (Math.abs(Math.log(w / h / r)) < Math.abs(Math.log(bw / bh / r)))
+      best = o;
+  }
+  return best;
+}
+
+export function qualityAndAspect(
+  args: Record<string, unknown>,
+  fallbackAspect?: string,
+): { quality: 'fast' | 'high'; aspect: string | undefined } {
+  const quality = oneOf(
+    args.quality,
+    'quality',
+    ['fast', 'high'] as const,
+    'fast',
+  );
+  const allowed: readonly string[] =
+    quality === 'high' ? HIGH_ASPECTS : FAST_ASPECTS;
+  if (
+    args.aspect_ratio === undefined ||
+    args.aspect_ratio === null ||
+    args.aspect_ratio === ''
+  ) {
+    return { quality, aspect: fallbackAspect };
+  }
+  const aspect = String(args.aspect_ratio);
+  if (!allowed.includes(aspect)) {
+    throw new ToolError(
+      (HIGH_ASPECTS as readonly string[]).includes(aspect)
+        ? `aspect_ratio ${aspect} needs quality "high".`
+        : `aspect_ratio must be one of ${HIGH_ASPECTS.join(', ')}.`,
+    );
+  }
+  return { quality, aspect };
+}
+
+function text(value: unknown, name: string, max: number): string {
+  const s = typeof value === 'string' ? value.trim() : '';
+  if (!s) throw new ToolError(`${name} is required.`);
+  if ([...s].length > max)
+    throw new ToolError(`${name} is longer than ${max} characters.`);
+  return s;
+}
+
+// --- add_text (canvas, not ffmpeg: no font files or filter escaping) -------
+
+const POSITIONS = [
+  'top',
+  'center',
+  'bottom',
+  'top_left',
+  'top_right',
+  'bottom_left',
+  'bottom_right',
+] as const;
+const COLORS: Record<string, string> = {
+  white: '#ffffff',
+  black: '#000000',
+  yellow: '#ffd600',
+  red: '#e53935',
+  blue: '#1e88e5',
+  green: '#43a047',
+  pink: '#ec407a',
+};
+
+export async function drawText(
+  blob: Blob,
+  mimeType: string,
+  args: Record<string, unknown>,
+): Promise<Blob> {
+  const content = text(args.text, 'text', 200);
+  const position = oneOf(args.position, 'position', POSITIONS, 'bottom');
+  const size = oneOf(
+    args.size,
+    'size',
+    ['small', 'medium', 'large'] as const,
+    'medium',
+  );
+  const color = oneOf(args.color, 'color', Object.keys(COLORS), 'white');
+  const style = oneOf(
+    args.style,
+    'style',
+    ['outline', 'box', 'plain'] as const,
+    'outline',
+  );
+  const bmp = await createImageBitmap(blob);
+  const canvas = new OffscreenCanvas(bmp.width, bmp.height);
+  const ctx = canvas.getContext('2d')!;
+  ctx.drawImage(bmp, 0, 0);
+  bmp.close();
+  const fontPx = Math.round(
+    Math.min(canvas.width, canvas.height) *
+      { small: 0.05, medium: 0.08, large: 0.12 }[size],
+  );
+  ctx.font = `bold ${fontPx}px system-ui, sans-serif`;
+  const margin = fontPx * 0.8;
+  // Wrap to the image width.
+  const lines: string[] = [];
+  for (const word of content.split(/\s+/)) {
+    const last = lines.at(-1);
+    if (
+      last !== undefined &&
+      ctx.measureText(`${last} ${word}`).width < canvas.width - margin * 2
+    ) {
+      lines[lines.length - 1] = `${last} ${word}`;
+    } else lines.push(word);
+  }
+  const lineH = fontPx * 1.2;
+  const blockH = lineH * lines.length;
+  const align: CanvasTextAlign = position.endsWith('left')
+    ? 'left'
+    : position.endsWith('right')
+      ? 'right'
+      : 'center';
+  const x =
+    align === 'left'
+      ? margin
+      : align === 'right'
+        ? canvas.width - margin
+        : canvas.width / 2;
+  const top = position.startsWith('top')
+    ? margin
+    : position === 'center'
+      ? (canvas.height - blockH) / 2
+      : canvas.height - margin - blockH;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'top';
+  lines.forEach((line, i) => {
+    const y = top + i * lineH;
+    if (style === 'box') {
+      const w = ctx.measureText(line).width;
+      const left = align === 'left' ? x : align === 'right' ? x - w : x - w / 2;
+      ctx.fillStyle =
+        color === 'black' ? 'rgba(255,255,255,0.75)' : 'rgba(0,0,0,0.6)';
+      ctx.fillRect(
+        left - fontPx * 0.25,
+        y - fontPx * 0.1,
+        w + fontPx * 0.5,
+        lineH,
+      );
+    }
+    if (style === 'outline') {
+      ctx.lineWidth = Math.max(2, fontPx / 10);
+      ctx.strokeStyle = color === 'black' ? '#fff' : '#000';
+      ctx.lineJoin = 'round';
+      ctx.strokeText(line, x, y);
+    }
+    ctx.fillStyle = COLORS[color];
+    ctx.fillText(line, x, y);
+  });
+  return canvas.convertToBlob(
+    mimeType === 'image/jpeg'
+      ? { type: 'image/jpeg', quality: 0.92 }
+      : { type: 'image/png' },
+  );
+}
+
+// Coalesce concurrent upload_image calls (e.g. duplicate tool_calls from Live)
+// so a single file pick adds the asset once and resolves all callers.
+let inFlightUpload: Promise<ToolOutput> | null = null;
+
+// --- the tool set ---------------------------------------------------------
+
+export const TOOLS: ToolDef[] = [
+  {
+    name: 'list_assets',
+    title: 'List board assets',
+    description:
+      'List every image and animation on the board (IDs, sizes, how each was made). The newest is last.',
+    inputSchema: obj({}),
+    readOnly: true,
+    untrusted: true,
+    async execute(_args, ctx) {
+      const assets = ctx.board.list().map(summarize);
+      return {
+        result: {
+          count: assets.length,
+          selected: ctx.board.selectedId,
+          assets,
+        },
+      };
+    },
+  },
+  {
+    name: 'describe_board',
+    title: 'Describe board',
+    description:
+      'Summarize the board: how many assets, which is selected, and the selected asset details.',
+    inputSchema: obj({}),
+    readOnly: true,
+    untrusted: true,
+    async execute(_args, ctx) {
+      const sel = ctx.board.selectedId
+        ? ctx.board.get(ctx.board.selectedId)
+        : undefined;
+      return {
+        result: {
+          count: ctx.board.list().length,
+          selected: sel ? summarize(sel) : null,
+        },
+        asset: sel,
+      };
+    },
+  },
+  {
+    name: 'select_asset',
+    title: 'Select asset',
+    description:
+      'Select an asset so the user sees it large and later tools act on it by default.',
+    inputSchema: obj(
+      {
+        asset_id: {
+          type: 'string',
+          description: 'ID of the board asset to select (from list_assets).',
+        },
+      },
+      ['asset_id'],
+    ),
+    untrusted: true,
+    async execute(args, ctx) {
+      const a = ctx.board.select(String(args.asset_id ?? ''));
+      return { result: { ...summarize(a), selected: true }, asset: a };
+    },
+  },
+  {
+    name: 'upload_image',
+    title: 'Upload image',
+    description:
+      'Ask the user to upload one or more images (PNG, JPEG or WebP) from their device onto the board so they can be edited, transformed, or used as reference images in generate_image or edit_image. Opens the file picker (or shows an upload prompt on the board) and waits for the user to choose or drop an image.',
+    inputSchema: obj({
+      prompt: {
+        type: 'string',
+        description:
+          'Optional short message shown to the user explaining what image to pick or drop.',
+      },
+    }),
+    untrusted: true,
+    async execute(args, ctx) {
+      if (!ctx.pickFiles) {
+        throw new ToolError('File upload is not available in this context.');
+      }
+      if (inFlightUpload) {
+        return inFlightUpload;
+      }
+      const msg =
+        typeof args.prompt === 'string' && args.prompt.trim()
+          ? args.prompt.trim().slice(0, 160)
+          : undefined;
+      const run = (async (): Promise<ToolOutput> => {
+        const files = await ctx.pickFiles!(msg, ctx.signal);
+        const valid = files.filter((f) =>
+          /^image\/(png|jpeg|webp)$/.test(f.type),
+        );
+        if (!valid.length) {
+          throw new ToolError('No PNG, JPEG or WebP image was selected.');
+        }
+        const added: Asset[] = [];
+        for (const file of valid) {
+          const dims = await imageSize(file);
+          added.push(
+            await ctx.board.add({
+              mimeType: file.type,
+              blob: file,
+              ...dims,
+              source: 'upload',
+              parents: [],
+              name: file.name ? file.name.slice(0, 60) : undefined,
+            }),
+          );
+        }
+        const last = added.at(-1)!;
+        return created(last, {
+          uploaded: added.map((a) => a.id),
+          count: added.length,
+        });
+      })();
+      inFlightUpload = run;
+      try {
+        return await run;
+      } finally {
+        if (inFlightUpload === run) inFlightUpload = null;
+      }
+    },
+  },
+  {
+    name: 'delete_asset',
+    title: 'Delete asset',
+    description:
+      'Delete one asset from the board. The user can undo the deletion for a few seconds.',
+    inputSchema: obj(
+      {
+        asset_id: {
+          type: 'string',
+          description: 'ID of the board asset to delete (from list_assets).',
+        },
+      },
+      ['asset_id'],
+    ),
+    consequential: true,
+    async execute(args, ctx) {
+      const a = ctx.board.require(args.asset_id);
+      await ctx.board.delete(a.id);
+      return {
+        result: {
+          deleted: a.id,
+          remaining: ctx.board.list().length,
+          undo_available: true,
+        },
+      };
+    },
+  },
+  {
+    name: 'clear_board',
+    title: 'Clear board',
+    description:
+      'Delete every asset currently on the board. Destructive action; the user can undo it for a few seconds.',
+    inputSchema: obj({}),
+    consequential: true,
+    async execute(_args, ctx) {
+      const removed = await ctx.board.clear();
+      return { result: { deleted: removed.length, undo_available: true } };
+    },
+  },
+  {
+    name: 'generate_image',
+    title: 'Generate image',
+    description:
+      'Create a new image from a detailed visual text prompt, optionally guided by 1 to 4 board assets in reference_asset_ids for style transfer, character consistency, or composition. Defaults to the fast quality tier; select high when maximum detail, a final version, or an extended aspect ratio is requested.',
+    inputSchema: obj(
+      {
+        prompt: {
+          type: 'string',
+          description: 'Detailed visual description of the image to generate.',
+        },
+        reference_asset_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 4,
+          description:
+            'Optional 1 to 4 board asset IDs to use as style, character, or composition references.',
+        },
+        aspect_ratio: {
+          type: 'string',
+          enum: [...HIGH_ASPECTS],
+          description: `Output aspect ratio (default 1:1). ${HIGH_ONLY.join(', ')} require quality "high".`,
+        },
+        quality: QUALITY_SCHEMA,
+      },
+      ['prompt'],
+    ),
+    untrusted: true,
+    async execute(args, ctx) {
+      const prompt = text(args.prompt, 'prompt', 4000);
+      const refs = referenceAssets(ctx, args, 4, true);
+      const { quality, aspect } = qualityAndAspect(args, '1:1');
+      const body: Record<string, unknown> = {
+        prompt,
+        aspect_ratio: aspect,
+        quality,
+      };
+      if (refs.length) {
+        body.images = await Promise.all(refs.map((a) => blobToDataURL(a.blob)));
+      }
+      const r = await callImageApi(ctx, '/api/images/generate', body);
+      const asset = await ctx.board.add({
+        mimeType: r.blob.type,
+        blob: r.blob,
+        ...(await imageSize(r.blob)),
+        source: 'generate_image',
+        parents: refs.map((a) => a.id),
+        prompt,
+        model: r.model,
+        quality,
+      });
+      return created(asset, { model_ms: r.millis, quality, model: r.model });
+    },
+  },
+  {
+    name: 'edit_image',
+    title: 'Edit image with AI',
+    description:
+      'Apply generative semantic edits to an image from a natural-language instruction (for example, changing lighting, adding objects, or restyling), optionally guided by 1 to 3 extra board assets in reference_asset_ids. Dedicated local tools handle crops, resizes, rotations, color adjustments, and preset filters.',
+    inputSchema: obj(
+      {
+        asset_id: assetId,
+        instruction: {
+          type: 'string',
+          description: 'Natural-language description of what to change.',
+        },
+        reference_asset_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 3,
+          description:
+            'Optional 1 to 3 additional board asset IDs to use as style or subject references alongside asset_id.',
+        },
+        aspect_ratio: {
+          type: 'string',
+          enum: [...HIGH_ASPECTS],
+          description: `Optional target aspect ratio. ${HIGH_ONLY.join(', ')} require quality "high".`,
+        },
+        quality: QUALITY_SCHEMA,
+      },
+      ['instruction'],
+    ),
+    untrusted: true,
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      const refs = referenceAssets(ctx, args, 3, false);
+      const instruction = text(args.instruction, 'instruction', 4000);
+      const { quality, aspect } = qualityAndAspect(args);
+      const body: Record<string, unknown> = {
+        instruction,
+        image: await blobToDataURL(src.blob),
+        quality,
+      };
+      if (refs.length) {
+        body.images = await Promise.all(refs.map((a) => blobToDataURL(a.blob)));
+      }
+      if (aspect) body.aspect_ratio = aspect;
+      const r = await callImageApi(ctx, '/api/images/edit', body);
+      const asset = await ctx.board.add({
+        mimeType: r.blob.type,
+        blob: r.blob,
+        ...(await imageSize(r.blob)),
+        source: 'edit_image',
+        parents: [src.id, ...refs.map((a) => a.id)],
+        prompt: instruction,
+        model: r.model,
+        quality,
+      });
+      return created(asset, { model_ms: r.millis, quality, model: r.model });
+    },
+  },
+  {
+    name: 'crop_image',
+    title: 'Crop image',
+    description:
+      'Crop an image locally, either to a centred aspect ratio or to a normalized rectangle.',
+    inputSchema: obj({
+      asset_id: assetId,
+      aspect_ratio: {
+        type: 'string',
+        enum: [...ASPECTS],
+        description:
+          'Centre-crop to this ratio (overrides left/top/right/bottom).',
+      },
+      left: {
+        type: 'number',
+        minimum: 0,
+        maximum: 1,
+        description:
+          'Left crop boundary as a fraction of image width (0 = left edge).',
+      },
+      top: {
+        type: 'number',
+        minimum: 0,
+        maximum: 1,
+        description:
+          'Top crop boundary as a fraction of image height (0 = top edge).',
+      },
+      right: {
+        type: 'number',
+        minimum: 0,
+        maximum: 1,
+        description:
+          'Right crop boundary as a fraction of image width (1 = right edge).',
+      },
+      bottom: {
+        type: 'number',
+        minimum: 0,
+        maximum: 1,
+        description:
+          'Bottom crop boundary as a fraction of image height (1 = bottom edge).',
+      },
+    }),
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      return runFfmpeg(
+        ctx,
+        'crop_image',
+        [src],
+        cropJob(src.mimeType, src, args),
+      );
+    },
+  },
+  {
+    name: 'resize_image',
+    title: 'Resize image',
+    description:
+      'Resize an image locally by a scale multiplier or to target pixel dimensions (preserving aspect ratio when only one dimension is provided).',
+    inputSchema: obj({
+      asset_id: assetId,
+      scale: {
+        type: 'number',
+        minimum: 0.05,
+        maximum: 4,
+        description:
+          'Proportional scale multiplier relative to the current size.',
+      },
+      width: {
+        type: 'integer',
+        minimum: 16,
+        maximum: 4096,
+        description:
+          'Target width in pixels; height scales proportionally when omitted.',
+      },
+      height: {
+        type: 'integer',
+        minimum: 16,
+        maximum: 4096,
+        description:
+          'Target height in pixels; width scales proportionally when omitted.',
+      },
+    }),
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      return runFfmpeg(
+        ctx,
+        'resize_image',
+        [src],
+        resizeJob(src.mimeType, src, args),
+      );
+    },
+  },
+  {
+    name: 'rotate_flip_image',
+    title: 'Rotate or flip image',
+    description:
+      'Rotate an image locally by quarter turns and/or mirror it horizontally or vertically.',
+    inputSchema: obj({
+      asset_id: assetId,
+      rotate: {
+        type: 'integer',
+        enum: [-270, -180, -90, 0, 90, 180, 270],
+        description:
+          'Clockwise rotation in degrees (negative rotates counter-clockwise).',
+      },
+      flip: {
+        type: 'string',
+        enum: ['none', 'horizontal', 'vertical'],
+        description: 'Mirror direction applied to the image.',
+      },
+    }),
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      return runFfmpeg(
+        ctx,
+        'rotate_flip_image',
+        [src],
+        rotateFlipJob(src.mimeType, args),
+      );
+    },
+  },
+  {
+    name: 'adjust_image',
+    title: 'Adjust image colors',
+    description:
+      'Adjust an image locally for brightness, contrast, saturation, gamma, or hue.',
+    inputSchema: obj({
+      asset_id: assetId,
+      brightness: {
+        type: 'number',
+        minimum: -1,
+        maximum: 1,
+        description: 'Brightness offset (0 = unchanged; positive brightens).',
+      },
+      contrast: {
+        type: 'number',
+        minimum: 0,
+        maximum: 3,
+        description: 'Contrast multiplier (1 = unchanged).',
+      },
+      saturation: {
+        type: 'number',
+        minimum: 0,
+        maximum: 3,
+        description:
+          'Color saturation multiplier (0 = grayscale, 1 = unchanged).',
+      },
+      gamma: {
+        type: 'number',
+        minimum: 0.1,
+        maximum: 4,
+        description: 'Gamma correction factor (1 = unchanged).',
+      },
+      hue: {
+        type: 'number',
+        minimum: -180,
+        maximum: 180,
+        description: 'Hue rotation angle in degrees (0 = unchanged).',
+      },
+    }),
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      return runFfmpeg(
+        ctx,
+        'adjust_image',
+        [src],
+        adjustJob(src.mimeType, args),
+      );
+    },
+  },
+  {
+    name: 'filter_image',
+    title: 'Apply image filter',
+    description: 'Apply a preset visual filter effect to an image locally.',
+    inputSchema: obj(
+      {
+        asset_id: assetId,
+        filter: {
+          type: 'string',
+          enum: Object.keys(FILTERS),
+          description: 'Preset visual effect to apply.',
+        },
+      },
+      ['filter'],
+    ),
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      return runFfmpeg(
+        ctx,
+        'filter_image',
+        [src],
+        filterJob(src.mimeType, args),
+      );
+    },
+  },
+  {
+    name: 'add_text',
+    title: 'Add text to image',
+    description: 'Render a caption or title onto an image.',
+    inputSchema: obj(
+      {
+        asset_id: assetId,
+        text: {
+          type: 'string',
+          maxLength: 200,
+          description: 'Caption or title text to draw onto the image.',
+        },
+        position: {
+          type: 'string',
+          enum: [...POSITIONS],
+          description:
+            'Placement of the text block on the image (default bottom).',
+        },
+        size: {
+          type: 'string',
+          enum: ['small', 'medium', 'large'],
+          description:
+            'Relative font size scaled to the image dimensions (default medium).',
+        },
+        color: {
+          type: 'string',
+          enum: Object.keys(COLORS),
+          description: 'Text fill color (default white).',
+        },
+        style: {
+          type: 'string',
+          enum: ['outline', 'box', 'plain'],
+          description:
+            'Legibility treatment behind or around the text (default outline).',
+        },
+      },
+      ['text'],
+    ),
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      const blob = await drawText(src.blob, src.mimeType, args);
+      const asset = await ctx.board.add({
+        mimeType: blob.type,
+        blob,
+        width: src.width,
+        height: src.height,
+        source: 'add_text',
+        parents: [src.id],
+        prompt: String(args.text),
+      });
+      return created(asset);
+    },
+  },
+  {
+    name: 'combine_images',
+    title: 'Combine images',
+    description:
+      'Place 2 to 4 images side by side, stacked, or in a 2x2 grid as one new image.',
+    inputSchema: obj(
+      {
+        asset_ids: assetIds(2, 4),
+        layout: {
+          type: 'string',
+          enum: ['horizontal', 'vertical', 'grid'],
+          description: 'Arrangement of the input images (default horizontal).',
+        },
+        gap: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 64,
+          description: 'White spacing between images in pixels.',
+        },
+      },
+      ['asset_ids'],
+    ),
+    async execute(args, ctx) {
+      const inputs = manyAssets(ctx, args.asset_ids, 2, 4);
+      return runFfmpeg(
+        ctx,
+        'combine_images',
+        inputs,
+        combineJob(
+          inputs.map((a) => a.mimeType),
+          args,
+        ),
+      );
+    },
+  },
+  {
+    name: 'make_animation',
+    title: 'Create animation',
+    description:
+      'Turn 2 to 12 images into an animation (GIF, MP4 or animated WebP), one image per frame.',
+    inputSchema: obj(
+      {
+        asset_ids: assetIds(2, 12),
+        format: {
+          type: 'string',
+          enum: ['gif', 'mp4', 'webp'],
+          description: 'Output animation container format (default gif).',
+        },
+        seconds_per_frame: {
+          type: 'number',
+          minimum: 0.1,
+          maximum: 5,
+          description: 'Display duration per frame in seconds.',
+        },
+        width: {
+          type: 'integer',
+          minimum: 128,
+          maximum: 1280,
+          description: 'Output width in pixels; frames are scaled to fit.',
+        },
+      },
+      ['asset_ids'],
+    ),
+    async execute(args, ctx) {
+      const inputs = manyAssets(ctx, args.asset_ids, 2, 12);
+      const job = animationJob(
+        inputs.map((a) => a.mimeType),
+        args,
+      );
+      const width = Math.max(
+        2,
+        Math.round(num(args.width, 'width', 128, 1280, 512) / 2) * 2,
+      );
+      return runFfmpeg(ctx, 'make_animation', inputs, job, {
+        width,
+        height: width,
+      });
+    },
+  },
+  {
+    name: 'convert_image',
+    title: 'Convert image format',
+    description: 'Convert an image locally to PNG, JPEG, or WebP.',
+    inputSchema: obj(
+      {
+        asset_id: assetId,
+        format: {
+          type: 'string',
+          enum: ['png', 'jpeg', 'webp'],
+          description: 'Target image file format.',
+        },
+        quality: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description:
+            'Encoding quality for JPEG and WebP (higher preserves more detail).',
+        },
+      },
+      ['format'],
+    ),
+    async execute(args, ctx) {
+      const src = stillImage(ctx.board.target(args.asset_id));
+      return runFfmpeg(
+        ctx,
+        'convert_image',
+        [src],
+        convertJob(src.mimeType, args),
+      );
+    },
+  },
+];

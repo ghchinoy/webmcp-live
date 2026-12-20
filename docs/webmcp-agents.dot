@@ -1,0 +1,51 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// WebMCP: register once on document.modelContext; both the browser's built-in
+// agent and an in-page agent discover and call the same tools.
+digraph webmcp_agents {
+  label = "WebMCP · one tool surface, two kinds of agent";
+  rankdir = LR;
+  ranksep = 0.7;
+  nodesep = 0.45;
+  newrank = true;
+
+  browser_agent [label="A. Browser agent\n(Chrome · DevTools)", class="agent-blue"];
+
+  subgraph cluster_tab {
+    label = "Browser tab (open page)";
+    class = "accent";
+
+    state  [label="Tab state & UI\n(IndexedDB · canvas)", class="store"];
+    tools  [label="Page capabilities\n(17 tools)", class="code"];
+    mc     [label="document.modelContext", class="primary code"];
+    inpage [label="B. In-page agent\n(live-client.ts)", class="agent-teal"];
+
+    {rank=same; tools; state;}
+  }
+
+  bridge [label="Go bridge\n(/ws/live)", class="code"];
+  live   [label="Gemini Live\n(gemini-3.8-live)", class="external"];
+
+  {rank=same; browser_agent; inpage;}
+
+  tools -> state [label="reads & updates", class="muted", dir=both];
+  tools -> mc    [label="1. registerTool()", class="primary code"];
+
+  mc -> browser_agent [dir=back, label="getTools()\nexecuteTool()", class="code"];
+  mc -> inpage        [dir=back, label="2. getTools()\n4. executeTool()", class="code"];
+
+  inpage -> bridge [label="WebSocket\n(JSON + PCM)", class="async", dir=both];
+  bridge -> live   [label="3. toolCall\n5. FunctionResponse", class="async", dir=both];
+}

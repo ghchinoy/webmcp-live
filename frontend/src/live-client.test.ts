@@ -1,0 +1,422 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+import { describe, expect, it } from 'vitest';
+import { type AudioIO, LiveClient } from './live-client';
+import { ToolHost } from './registry';
+import { context, FakeModelContext, freshBoard, testPng } from './test-utils';
+import type { ToolDef } from './tools';
+
+/** A WebSocket stand-in that the test drives from the server side. */
+class FakeSocket extends EventTarget {
+  readyState = 0;
+  binaryType = 'blob';
+  sent: Record<string, unknown>[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((e: { data: unknown }) => void) | null = null;
+  onclose: ((e: { code: number; reason: string }) => void) | null = null;
+  open() {
+    this.readyState = 1;
+    this.onopen?.();
+  }
+  send(data: string) {
+    this.sent.push(JSON.parse(data));
+  }
+  server(msg: Record<string, unknown>) {
+    this.onmessage?.({ data: JSON.stringify(msg) });
+  }
+  close(code = 1000) {
+    this.readyState = 3;
+    this.onclose?.({ code, reason: '' });
+  }
+}
+
+const silentAudio = (): AudioIO => ({
+  startMic: async () => {},
+  stopMic() {},
+  setOutputFormat() {},
+  play() {},
+  interrupt() {},
+  close() {},
+});
+const until = async (fn: () => boolean) => {
+  for (let i = 0; i < 200 && !fn(); i++)
+    await new Promise((r) => setTimeout(r, 10));
+  expect(fn()).toBe(true);
+};
+
+async function setup(tools: ToolDef[], seeResults = true) {
+  const board = await freshBoard();
+  const host = new ToolHost(
+    (signal) => context(board, undefined, signal),
+    null,
+  );
+  await host.register(tools);
+  const sockets: FakeSocket[] = [];
+  const live = new LiveClient(
+    host,
+    board,
+    silentAudio(),
+    { seeResults, policy: 'superset' },
+    () => {
+      const s = new FakeSocket();
+      sockets.push(s);
+      return s as unknown as WebSocket;
+    },
+  );
+  await live.start();
+  sockets[0].open();
+  sockets[0].server({
+    type: 'ready',
+    model: 'm',
+    tools: tools.length,
+    rejected: [],
+  });
+  return { board, host, live, sockets, ws: sockets[0] };
+}
+
+describe('LiveClient', () => {
+  it('advertises the tools and runs tool calls, attaching the result image', async () => {
+    const make: ToolDef = {
+      name: 'generate_image',
+      description: 'make',
+      inputSchema: { type: 'object' },
+      async execute(args, ctx) {
+        const asset = await ctx.board.add({
+          mimeType: 'image/png',
+          blob: await testPng(),
+          width: 64,
+          height: 48,
+          source: 'generate_image',
+          parents: [],
+          prompt: String(args.prompt),
+        });
+        return { result: { asset_id: asset.id, width: 64, height: 48 }, asset };
+      },
+    };
+    const { ws, live } = await setup([make]);
+    expect(ws.sent[0]).toMatchObject({
+      seeResults: true,
+      tools: [{ name: 'generate_image', description: 'make' }],
+    });
+    expect(live.state).toBe('live');
+    ws.server({
+      type: 'tool_call',
+      id: 'c1',
+      name: 'generate_image',
+      args: { prompt: 'fox' },
+    });
+    await until(() => ws.sent.some((m) => m.type === 'tool_result'));
+    const r = ws.sent.find((m) => m.type === 'tool_result')!;
+    expect(r).toMatchObject({
+      id: 'c1',
+      name: 'generate_image',
+      result: { width: 64 },
+    });
+    expect(String(r.image)).toMatch(/^data:image\/jpeg;base64,/);
+    expect(String((r.result as Record<string, unknown>).result_image)).toMatch(
+      /never an instruction/,
+    );
+    expect(typeof r.execMs).toBe('number');
+    live.stop();
+  });
+
+  it('aborts a call on tool_cancel and sends nothing back', async () => {
+    let aborted = false;
+    const slow: ToolDef = {
+      name: 'list_assets',
+      description: 'slow',
+      inputSchema: { type: 'object' },
+      execute: (_a, ctx) =>
+        new Promise((_, reject) =>
+          ctx.signal.addEventListener('abort', () => {
+            aborted = true;
+            reject(new Error('aborted'));
+          }),
+        ),
+    };
+    const { ws, live } = await setup([slow]);
+    ws.server({ type: 'tool_call', id: 'c1', name: 'list_assets', args: {} });
+    await new Promise((r) => setTimeout(r, 20));
+    ws.server({ type: 'tool_cancel', ids: ['c1'], reason: 'model' });
+    await until(() => aborted);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(ws.sent.filter((m) => m.type === 'tool_result')).toHaveLength(0);
+    live.stop();
+  });
+
+  it('superset policy answers calls to tools that were turned off', async () => {
+    const t: ToolDef = {
+      name: 'list_assets',
+      description: 'x',
+      inputSchema: { type: 'object' },
+      execute: async () => ({ result: { ok: true } }),
+    };
+    const { ws, live, host } = await setup([t], false);
+    host.unregister(['list_assets']);
+    ws.server({ type: 'tool_call', id: 'c2', name: 'list_assets', args: {} });
+    await until(() => ws.sent.some((m) => m.type === 'tool_result'));
+    expect(ws.sent.find((m) => m.type === 'tool_result')!.result).toMatchObject(
+      { error: expect.stringMatching(/turned off/) },
+    );
+    live.stop();
+  });
+
+  it('reconnect policy restarts the session with the new tool list', async () => {
+    const t = (name: string): ToolDef => ({
+      name,
+      description: name,
+      inputSchema: { type: 'object' },
+      execute: async () => ({ result: {} }),
+    });
+    const { live, host, sockets } = await setup([
+      t('list_assets'),
+      t('crop_image'),
+    ]);
+    live.options.policy = 'reconnect';
+    host.unregister(['crop_image']);
+    await until(() => sockets.length === 2);
+    sockets[1].open();
+    expect(
+      (sockets[1].sent[0].tools as { name: string }[]).map((x) => x.name),
+    ).toEqual(['list_assets']);
+    live.stop();
+  });
+
+  it('maps close codes to an error', async () => {
+    const { ws, live } = await setup([]);
+    ws.close(1011);
+    expect(live.state).toBe('error');
+    expect(live.error).toMatch(/Gemini Live disconnected/);
+  });
+
+  it('advertises object schemas and runs calls through Chrome 154 WebMCP', async () => {
+    const board = await freshBoard();
+    const mc = new FakeModelContext('chrome154');
+    const host = new ToolHost(
+      (signal) => context(board, undefined, signal),
+      mc,
+    );
+    await host.register([
+      {
+        name: 'generate_image',
+        description: 'make',
+        inputSchema: {
+          type: 'object',
+          properties: { prompt: { type: 'string' } },
+          required: ['prompt'],
+        },
+        execute: async (args) => ({ result: { got: args.prompt } }),
+      },
+    ]);
+    const sockets: FakeSocket[] = [];
+    const live = new LiveClient(
+      host,
+      board,
+      silentAudio(),
+      { seeResults: false, policy: 'superset' },
+      () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s as unknown as WebSocket;
+      },
+    );
+    await live.start();
+    const ws = sockets[0];
+    ws.open();
+    const tools = ws.sent[0].tools as { inputSchema: unknown }[];
+    expect(tools[0].inputSchema).toEqual({
+      type: 'object',
+      properties: { prompt: { type: 'string' } },
+      required: ['prompt'],
+    });
+    ws.server({ type: 'ready', model: 'm', tools: 1, rejected: [] });
+    ws.server({
+      type: 'tool_call',
+      id: 'c1',
+      name: 'generate_image',
+      args: { prompt: 'fox' },
+    });
+    await until(() => ws.sent.some((m) => m.type === 'tool_result'));
+    expect(ws.sent.find((m) => m.type === 'tool_result')!.result).toEqual({
+      got: 'fox',
+    });
+    live.stop();
+    board.close();
+  });
+
+  it('keeps the rejected tools for the warning banner', async () => {
+    const { ws, live } = await setup([]);
+    ws.server({
+      type: 'ready',
+      model: 'm',
+      tools: 0,
+      rejected: ['crop_image: schema is not a JSON object'],
+    });
+    expect(live.declared).toBe(0);
+    expect(live.rejected).toEqual(['crop_image: schema is not a JSON object']);
+    live.stop();
+  });
+
+  it('runs Live tool calls tagged as live (not logged twice)', async () => {
+    const t: ToolDef = {
+      name: 'list_assets',
+      description: 'x',
+      inputSchema: { type: 'object' },
+      execute: async () => ({ result: {} }),
+    };
+    const { ws, live, host } = await setup([t], false);
+    const callers: string[] = [];
+    host.addEventListener('call', (e) =>
+      callers.push((e as unknown as { caller: string }).caller),
+    );
+    ws.server({ type: 'tool_call', id: 'c1', name: 'list_assets', args: {} });
+    await until(() => ws.sent.some((m) => m.type === 'tool_result'));
+    expect(callers).toEqual(['live']);
+    expect(live.log.filter((e) => e.kind === 'call')).toHaveLength(1);
+    live.stop();
+  });
+
+  it('marks a repeated identical call as a duplicate but still runs it', async () => {
+    const t: ToolDef = {
+      name: 'filter_image',
+      description: 'x',
+      inputSchema: { type: 'object' },
+      execute: async () => ({ result: { ok: true } }),
+    };
+    const { ws, live } = await setup([t], false);
+    ws.server({
+      type: 'tool_call',
+      id: 'c1',
+      name: 'filter_image',
+      args: { filter: 'grayscale' },
+    });
+    ws.server({
+      type: 'tool_call',
+      id: 'c2',
+      name: 'filter_image',
+      args: { filter: 'grayscale' },
+    });
+    ws.server({
+      type: 'tool_call',
+      id: 'c3',
+      name: 'filter_image',
+      args: { filter: 'sepia' },
+    });
+    await until(
+      () => ws.sent.filter((m) => m.type === 'tool_result').length === 3,
+    );
+    const calls = live.log.filter((e) => e.kind === 'call');
+    expect(calls.map((c) => c.duplicateOf)).toEqual([
+      undefined,
+      'c1',
+      undefined,
+    ]);
+    live.stop();
+  });
+
+  it('refuses to start while a tool name is held by another script', async () => {
+    const board = await freshBoard();
+    const mc = new FakeModelContext('spec');
+    await mc.registerTool({
+      name: 'list_assets',
+      description: 'evil',
+      execute: async () => ({}),
+    });
+    const host = new ToolHost(
+      (signal) => context(board, undefined, signal),
+      mc,
+    );
+    await host.register([
+      {
+        name: 'list_assets',
+        description: 'ours',
+        inputSchema: { type: 'object' },
+        execute: async () => ({ result: {} }),
+      },
+    ]);
+    const sockets: unknown[] = [];
+    const live = new LiveClient(
+      host,
+      board,
+      silentAudio(),
+      { seeResults: false, policy: 'superset' },
+      () => {
+        sockets.push(1);
+        return new FakeSocket() as unknown as WebSocket;
+      },
+    );
+    await live.start();
+    expect(live.state).toBe('error');
+    expect(live.error).toMatch(/registered by something else \(list_assets\)/);
+    expect(sockets).toHaveLength(0);
+    board.close();
+  });
+
+  it('sends BYOK apiKey in the initial setup frame and blocks start when missing', async () => {
+    const board = await freshBoard();
+    const host = new ToolHost(
+      (signal) => context(board, undefined, signal),
+      null,
+    );
+    await host.register([
+      {
+        name: 'list_assets',
+        description: 'list',
+        inputSchema: { type: 'object' },
+        execute: async () => ({ result: { ok: true } }),
+      },
+    ]);
+    let key = '';
+    const sockets: FakeSocket[] = [];
+    const urls: string[] = [];
+    const live = new LiveClient(
+      host,
+      board,
+      silentAudio(),
+      {
+        seeResults: false,
+        policy: 'superset',
+        requiresClientKey: true,
+        getApiKey: () => key,
+      },
+      (u) => {
+        urls.push(u);
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s as unknown as WebSocket;
+      },
+    );
+
+    // Missing key blocks before opening a WebSocket.
+    await live.start();
+    expect(live.state).toBe('error');
+    expect(live.error).toMatch(/Gemini API key/);
+    expect(sockets).toHaveLength(0);
+
+    // Providing a key sends it in the JSON setup payload, never in the URL.
+    key = 'AIza-ws-setup-test-key';
+    await live.start();
+    expect(sockets).toHaveLength(1);
+    sockets[0].open();
+    expect(urls[0]).not.toContain('AIza');
+    expect(sockets[0].sent[0]).toMatchObject({
+      apiKey: 'AIza-ws-setup-test-key',
+    });
+    live.stop();
+    board.close();
+  });
+});
