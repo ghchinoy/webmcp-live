@@ -23,12 +23,11 @@ import type { Asset } from './board';
  * - The edges fade only on the side that has more content.
  * - The selected thumbnail is scrolled into view when it changes (e.g. after
  *   a tool adds an asset), so the newest result is always visible.
- * - Keyboard: a single tab stop (roving tabindex); Left/Right/Home/End move
- *   and select. Fires `select` with `detail: {id}`.
- * - Delete/Backspace on a thumbnail, or its × (mouse/touch), fires `delete`
- *   with `detail: {id}`; focus follows the new selection. The × is not a
- *   separate tab stop (no nested controls inside an option), so keyboard
- *   users get the shortcut, announced with aria-keyshortcuts.
+ * - Keyboard: roving tabindex on the selected thumbnail and its sibling delete
+ *   button; Left/Right/Home/End move and select. Fires `select` with
+ *   `detail: {id}`.
+ * - Delete/Backspace on a thumbnail, or activating its × button, fires `delete`
+ *   with `detail: {id}`; keyboard deletion refocuses the new selection.
  */
 @customElement('board-thumbs')
 export class BoardThumbs extends LitElement {
@@ -91,9 +90,7 @@ export class BoardThumbs extends LitElement {
   /** Scrolls only the strip (never the page) so the selection is visible. */
   private revealSelected(): void {
     const v = this.viewport;
-    const el = this.renderRoot.querySelector<HTMLElement>(
-      '[aria-selected="true"]',
-    );
+    const el = this.renderRoot.querySelector<HTMLElement>('li[data-selected]');
     if (!v || !el) return;
     const left = el.offsetLeft - 8;
     const right = el.offsetLeft + el.offsetWidth + 8 - v.clientWidth;
@@ -116,7 +113,7 @@ export class BoardThumbs extends LitElement {
     if (focus) {
       void this.updateComplete.then(() =>
         this.renderRoot
-          .querySelector<HTMLElement>(`[data-id="${id}"]`)
+          .querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"] .thumb`)
           ?.focus({ preventScroll: true }),
       );
     }
@@ -135,7 +132,7 @@ export class BoardThumbs extends LitElement {
       setTimeout(() => {
         void this.updateComplete.then(() =>
           this.renderRoot
-            .querySelector<HTMLElement>('[aria-selected="true"]')
+            .querySelector<HTMLElement>('li[data-selected] .thumb')
             ?.focus({ preventScroll: true }),
         );
       }, 50);
@@ -176,31 +173,39 @@ export class BoardThumbs extends LitElement {
       ? this.selectedId
       : this.assets.at(-1)?.id;
     return html`<div class="viewport">
-      <ul role="listbox" aria-label="Board assets" aria-orientation="horizontal" @keydown=${this.onKey}>
-        ${this.assets.map(
-          (a) => html`<li
-            role="option"
-            data-id=${a.id}
-            aria-selected=${a.id === sel ? 'true' : 'false'}
-            tabindex=${a.id === sel ? 0 : -1}
-            title=${`${a.name} · ${a.source} · ${a.width}×${a.height}`}
-            aria-keyshortcuts="Delete"
-            @click=${() => this.choose(a.id)}
-          >
-            ${
-              a.mimeType.startsWith('video/')
-                ? html`<span class="vid" aria-label=${a.name}>MP4</span>`
-                : html`<img src=${this.urlFor(a)} alt=${a.name} loading="lazy" />`
-            }
-            ${a.mimeType === 'image/gif' || a.mimeType.startsWith('video/') ? html`<span class="tag">anim</span>` : nothing}
-            <span class="del" aria-hidden="true" title="Delete (undo available)" @click=${(
-              e: Event,
-            ) => {
-              e.stopPropagation();
-              this.requestDelete(a.id, false);
-            }}>×</span>
-          </li>`,
-        )}
+      <ul aria-label="Board assets" @keydown=${this.onKey}>
+        ${this.assets.map((a) => {
+          const selected = a.id === sel;
+          return html`<li data-id=${a.id} ?data-selected=${selected}>
+            <button
+              type="button"
+              class="thumb"
+              aria-pressed=${selected ? 'true' : 'false'}
+              aria-label=${a.name}
+              tabindex=${selected ? 0 : -1}
+              title=${`${a.name} · ${a.source} · ${a.width}×${a.height}`}
+              aria-keyshortcuts="Delete"
+              @click=${() => this.choose(a.id)}
+            >
+              ${
+                a.mimeType.startsWith('video/')
+                  ? html`<span class="vid" aria-hidden="true">MP4</span>`
+                  : html`<img src=${this.urlFor(a)} alt=${a.name} loading="lazy" />`
+              }
+              ${a.mimeType === 'image/gif' || a.mimeType.startsWith('video/') ? html`<span class="tag" aria-hidden="true">anim</span>` : nothing}
+            </button>
+            <button
+              type="button"
+              class="del"
+              aria-label=${`Delete ${a.name}`}
+              title="Delete (undo available)"
+              tabindex=${selected ? 0 : -1}
+              @click=${(e: MouseEvent) => {
+                this.requestDelete(a.id, e.detail === 0);
+              }}
+            >×</button>
+          </li>`;
+        })}
       </ul>
     </div>`;
   }
@@ -263,29 +268,61 @@ export class BoardThumbs extends LitElement {
       width: 72px;
       height: 72px;
       border-radius: var(--radius-m);
-      overflow: hidden;
-      cursor: pointer;
       scroll-snap-align: start;
       background: var(--surface-container);
-      outline-offset: 2px;
       box-shadow: inset 0 0 0 1px var(--outline-variant);
       transition:
         transform var(--duration-fast) var(--easing-standard),
         box-shadow var(--duration-fast) var(--easing-standard);
     }
     li:hover { transform: translateY(-1px); }
-    .del { position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font: 600 15px/1 var(--font); background: rgba(0, 0, 0, 0.65); color: #fff; opacity: 0; transition: opacity var(--duration-fast) var(--easing-standard), background-color var(--duration-fast) var(--easing-standard); }
-    li:hover .del, li:focus-visible .del { opacity: 1; }
-    @media (hover: none) { li[aria-selected='true'] .del { opacity: 1; } }
+    .thumb {
+      display: block;
+      width: 100%;
+      height: 100%;
+      padding: 0;
+      border: 0;
+      border-radius: inherit;
+      overflow: hidden;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      outline-offset: 2px;
+    }
+    .thumb:focus-visible { outline: var(--focus); }
+    .del {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      min-width: 24px;
+      min-height: 24px;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      border: 0;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font: 600 15px/1 var(--font);
+      background: rgba(0, 0, 0, 0.65);
+      color: #fff;
+      cursor: pointer;
+      opacity: 0;
+      outline-offset: 2px;
+      transition: opacity var(--duration-fast) var(--easing-standard), background-color var(--duration-fast) var(--easing-standard);
+    }
+    li:hover .del, li:focus-within .del { opacity: 1; }
+    @media (hover: none) { li[data-selected] .del { opacity: 1; } }
     .del:hover { background: var(--danger); color: var(--on-danger); }
-    li[aria-selected='true'] { box-shadow: 0 0 0 3px var(--primary); }
-    li:focus-visible { outline: var(--focus); }
+    .del:focus-visible { opacity: 1; outline: var(--focus); }
+    li[data-selected] { box-shadow: 0 0 0 3px var(--primary); }
     img { width: 100%; height: 100%; object-fit: cover; display: block; }
     .vid { display: flex; width: 100%; height: 100%; align-items: center; justify-content: center; font: 600 12px var(--font-mono); color: var(--on-surface-variant); }
     .tag { position: absolute; right: 4px; bottom: 4px; padding: 0 5px; border-radius: 6px; font-size: 10px; background: rgba(0, 0, 0, 0.6); color: #fff; }
     @media (forced-colors: active) {
-      li[aria-selected='true'] { border: 2px solid Highlight; }
-      li:focus-visible { outline: 2px solid CanvasText; outline-offset: 2px; }
+      li[data-selected] { border: 2px solid Highlight; }
+      .thumb:focus-visible, .del:focus-visible { outline: 2px solid CanvasText; outline-offset: 2px; }
     }
     @media (prefers-reduced-motion: reduce) { li, .del { transition: none; } }
   `;
