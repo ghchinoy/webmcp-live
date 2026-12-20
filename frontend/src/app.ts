@@ -296,6 +296,12 @@ export class WebmcpLab extends LitElement {
           ? String(e.result.error)
           : `${typeof e.result.asset_id === 'string' ? e.result.asset_id : 'ok'} (${e.ms} ms)`,
       });
+      this.sendToolBeacon(
+        e.name,
+        e.caller === 'external' ? 'other_agent' : 'app',
+        !e.result.error,
+        e.ms,
+      );
     });
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('keydown', this.onUndoKey);
@@ -374,6 +380,35 @@ export class WebmcpLab extends LitElement {
       }
     } catch {
       // Offline / unit-test harness without /api/config: keep default server mode.
+    }
+  }
+
+  private sendToolBeacon(
+    tool: string,
+    caller: 'app' | 'other_agent',
+    ok: boolean,
+    ms: number,
+  ): void {
+    if (!this.serverConfig?.telemetry) return;
+    if (
+      typeof navigator === 'undefined' ||
+      typeof navigator.sendBeacon !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const payload = JSON.stringify({
+        tool,
+        caller,
+        ok,
+        ms: Math.max(0, Math.round(ms)),
+      });
+      navigator.sendBeacon(
+        '/api/telemetry',
+        new Blob([payload], { type: 'application/json' }),
+      );
+    } catch {
+      // Fire-and-forget telemetry never blocks tool execution.
     }
   }
 

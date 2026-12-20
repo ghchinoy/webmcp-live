@@ -176,14 +176,30 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	started := time.Now()
 	sessionStarted := false
+	var (
+		sessionStats livebridge.SessionStats
+		hasStats     bool
+	)
 	defer func() {
 		remaining := b.sessions.release(ip)
 		if sessionStarted {
-			reqLog.Info("live session ended",
+			attrs := []any{
 				"event", "session_ended",
 				"durationMs", time.Since(started).Milliseconds(),
 				"activeSessions", remaining,
-			)
+			}
+			if hasStats {
+				attrs = append(attrs,
+					"turns", sessionStats.Turns,
+					"interruptedTurns", sessionStats.InterruptedTurns,
+					"toolCalls", sessionStats.ToolCalls,
+					"toolCancellations", sessionStats.ToolCancellations,
+				)
+				if len(sessionStats.ToolCounts) > 0 {
+					attrs = append(attrs, "toolCounts", sessionStats.ToolCounts)
+				}
+			}
+			reqLog.Info("live session ended", attrs...)
 		}
 	}()
 
@@ -289,6 +305,10 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 			SessionCap: sessionCap,
 		},
 		Tools: tools,
+		OnSessionEnd: func(st livebridge.SessionStats) {
+			sessionStats = st
+			hasStats = true
+		},
 		OnCustomClientMessage: func(_ *livebridge.Bridge, msg livebridge.ClientMessage) bool {
 			if msg.Type == "see_results" {
 				tools.SetSeeVisualResults(msg.Enabled)

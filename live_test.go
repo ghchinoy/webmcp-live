@@ -15,10 +15,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -455,4 +457,110 @@ func TestLiveBridge_SessionCapAndRelease(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	t.Fatal("session slot was not released after ws1 closed")
+}
+
+func TestLiveBridge_SessionEndedLogsStats(t *testing.T) {
+	var logBuf bytes.Buffer
+	prevLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prevLog)
+
+	sess := newFakeSession()
+	bridge := &liveBridge{
+		connector: &fakeConnector{session: sess, configs: make(chan *genai.LiveConnectConfig, 1)},
+		model:     "gemini-4-live",
+		backend:   backendGeminiAPI,
+		authMode:  authModeBYOK,
+	}
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		bridge.handle(w, r)
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}}); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var ready map[string]any
+	if err := ws.ReadJSON(&ready); err != nil || ready["type"] != "ready" {
+		t.Fatalf("ready = %+v (err=%v)", ready, err)
+	}
+
+	// Simulate one tool call (with a sentinel arg that must not appear in INFO logs) + one completed turn.
+	sess.recv <- &genai.LiveServerMessage{
+		ToolCall: &genai.LiveServerToolCall{
+			FunctionCalls: []*genai.FunctionCall{{
+				ID:   "call-stats-1",
+				Name: "crop_image",
+				Args: map[string]any{"asset_id": "secret-arg-do-not-log"},
+			}},
+		},
+	}
+	var callMsg map[string]any
+	if err := ws.ReadJSON(&callMsg); err != nil || callMsg["type"] != "tool_call" {
+		t.Fatalf("tool_call = %+v (err=%v)", callMsg, err)
+	}
+	if err := ws.WriteJSON(map[string]any{
+		"type":   "tool_result",
+		"id":     "call-stats-1",
+		"name":   "crop_image",
+		"result": map[string]any{"ok": true},
+	}); err != nil {
+		t.Fatalf("write tool_result: %v", err)
+	}
+	<-sess.responses
+
+	sess.recv <- &genai.LiveServerMessage{
+		ServerContent: &genai.LiveServerContent{TurnComplete: true},
+	}
+	for {
+		var msg map[string]any
+		if err := ws.ReadJSON(&msg); err != nil {
+			t.Fatalf("waiting for turn_complete: %v", err)
+		}
+		if msg["type"] == "turn_complete" {
+			break
+		}
+	}
+
+	_ = ws.Close()
+	<-done
+
+	logs := logBuf.String()
+	if strings.Contains(logs, "secret-arg-do-not-log") {
+		t.Fatalf("tool argument leaked into INFO logs: %s", logs)
+	}
+
+	var ended map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if rec["event"] == "session_ended" {
+			ended = rec
+		}
+	}
+	if ended == nil {
+		t.Fatalf("missing session_ended log record in:\n%s", logs)
+	}
+	if ended["turns"] != float64(1) {
+		t.Errorf("turns = %v, want 1", ended["turns"])
+	}
+	if ended["toolCalls"] != float64(1) {
+		t.Errorf("toolCalls = %v, want 1", ended["toolCalls"])
+	}
+	counts, ok := ended["toolCounts"].(map[string]any)
+	if !ok || counts["crop_image"] != float64(1) {
+		t.Errorf("toolCounts = %#v, want map[crop_image:1]", ended["toolCounts"])
+	}
 }

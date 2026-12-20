@@ -25,6 +25,7 @@ export interface ServerConfig {
   imageModelHigh: string;
   requiresClientKey: boolean;
   allowClientKey: boolean;
+  telemetry?: boolean;
 }
 
 const KEY_DB_NAME = 'webmcp-live-keys';

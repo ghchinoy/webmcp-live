@@ -515,3 +515,71 @@ func TestRequestLogger_TraceAndIP(t *testing.T) {
 		t.Errorf("trace = %v, want %q", entry["logging.googleapis.com/trace"], wantTrace)
 	}
 }
+
+func TestToolTelemetry(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	h := newMux(config{distDir: t.TempDir()}, &imageService{}, &liveBridge{})
+
+	t.Run("accepts_allowlisted_tool_and_logs_structured_event", func(t *testing.T) {
+		buf.Reset()
+		req := httptest.NewRequest(http.MethodPost, "http://example.test/api/telemetry", strings.NewReader(`{"tool":"filter_image","caller":"other_agent","ok":true,"ms":42}`))
+		req.Header.Set("Origin", "http://example.test")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204 (%s)", w.Code, w.Body.String())
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		if entry["event"] != "page_tool_invoked" || entry["tool"] != "filter_image" || entry["caller"] != "other_agent" {
+			t.Errorf("unexpected log entry: %+v", entry)
+		}
+	})
+
+	t.Run("rejects_unknown_tool_invalid_caller_and_extra_fields", func(t *testing.T) {
+		for _, body := range []string{
+			`{"tool":"rm_rf","caller":"other_agent","ok":true,"ms":1}`,
+			`{"tool":"filter_image","caller":"live","ok":true,"ms":1}`,
+			`{"tool":"filter_image","caller":"app","ok":true,"ms":1,"prompt":"secret"}`,
+		} {
+			req := httptest.NewRequest(http.MethodPost, "http://example.test/api/telemetry", strings.NewReader(body))
+			req.Header.Set("Origin", "http://example.test")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("body %s: status = %d, want 400", body, w.Code)
+			}
+		}
+	})
+
+	t.Run("rejects_foreign_origin_with_403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://example.test/api/telemetry", strings.NewReader(`{"tool":"list_assets","caller":"other_agent","ok":true,"ms":5}`))
+		req.Header.Set("Origin", "https://evil.example")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", w.Code)
+		}
+	})
+
+	t.Run("disabled_telemetry_returns_204_without_logging", func(t *testing.T) {
+		buf.Reset()
+		hOff := newMux(config{distDir: t.TempDir(), disableTelemetry: true}, &imageService{}, &liveBridge{})
+		req := httptest.NewRequest(http.MethodPost, "http://example.test/api/telemetry", strings.NewReader(`{"tool":"list_assets","caller":"app","ok":true,"ms":5}`))
+		req.Header.Set("Origin", "http://example.test")
+		w := httptest.NewRecorder()
+		hOff.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent {
+			t.Errorf("status = %d, want 204", w.Code)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("expected no log when disabled, got %q", buf.String())
+		}
+	})
+}

@@ -56,6 +56,7 @@ type config struct {
 	port              string
 	otTokens          []string
 	distDir           string
+	disableTelemetry  bool
 }
 
 func loadConfig() config {
@@ -90,17 +91,24 @@ func loadConfig() config {
 		// an Origin-Trial header so no token is committed.
 		// One token per origin (run.app URL, custom domain): Chrome uses the
 		// one matching the page's origin. Comma- or space-separated.
-		otTokens: splitTokens(os.Getenv("WEBMCP_OT_TOKEN")),
-		distDir:  envOr("DIST_DIR", "frontend/dist"),
+		otTokens:         splitTokens(os.Getenv("WEBMCP_OT_TOKEN")),
+		distDir:          envOr("DIST_DIR", "frontend/dist"),
+		disableTelemetry: !parseBoolEnvDefault(os.Getenv("ENABLE_TOOL_TELEMETRY"), true),
 	}
 }
 
 func parseBoolEnv(v string) bool {
+	return parseBoolEnvDefault(v, false)
+}
+
+func parseBoolEnvDefault(v string, fallback bool) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "true", "yes", "on":
 		return true
-	default:
+	case "0", "false", "no", "off":
 		return false
+	default:
+		return fallback
 	}
 }
 
@@ -298,6 +306,7 @@ type clientConfigResponse struct {
 	ImageModelHigh    string `json:"imageModelHigh"`
 	RequiresClientKey bool   `json:"requiresClientKey"`
 	AllowClientKey    bool   `json:"allowClientKey"`
+	Telemetry         bool   `json:"telemetry"`
 }
 
 func handleClientConfig(cfg config, live *liveBridge) http.HandlerFunc {
@@ -327,7 +336,62 @@ func handleClientConfig(cfg config, live *liveBridge) http.HandlerFunc {
 			ImageModelHigh:    cfg.imageModelHigh,
 			RequiresClientKey: requiresKey,
 			AllowClientKey:    cfg.allowClientAPIKey || mode == authModeBYOK,
+			Telemetry:         !cfg.disableTelemetry,
 		})
+	}
+}
+
+const (
+	maxTelemetryBodyBytes = 4 << 10
+	maxTelemetryMs        = 600_000
+)
+
+type toolTelemetryEvent struct {
+	Tool   string `json:"tool"`
+	Caller string `json:"caller"`
+	OK     bool   `json:"ok"`
+	Ms     int64  `json:"ms"`
+}
+
+// handleToolTelemetry accepts privacy-safe, allowlisted page-tool usage beacons
+// (tool name, caller type, ok, elapsed ms; zero arguments or media) so local
+// UI and external WebMCP agent invocations are observable in Cloud Logging.
+func handleToolTelemetry(cfg config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if cfg.disableTelemetry {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxTelemetryBodyBytes)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		var ev toolTelemetryEvent
+		if err := dec.Decode(&ev); err != nil {
+			http.Error(w, "invalid telemetry payload", http.StatusBadRequest)
+			return
+		}
+		if !allowedTools[ev.Tool] {
+			http.Error(w, "unknown tool", http.StatusBadRequest)
+			return
+		}
+		if ev.Caller != "app" && ev.Caller != "other_agent" {
+			http.Error(w, "invalid caller", http.StatusBadRequest)
+			return
+		}
+		if ev.Ms < 0 {
+			ev.Ms = 0
+		} else if ev.Ms > maxTelemetryMs {
+			ev.Ms = maxTelemetryMs
+		}
+		requestLogger(r).Info("page tool invoked",
+			"event", "page_tool_invoked",
+			"tool", ev.Tool,
+			"caller", ev.Caller,
+			"ok", ev.OK,
+			"ms", ev.Ms,
+		)
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -335,11 +399,13 @@ func newMux(cfg config, images *imageService, live *liveBridge) http.Handler {
 	mux := http.NewServeMux()
 	imgLimit := newIPRateLimiter(0.5, 10, defaultMaxRateLimitEntries)
 	wsLimit := newIPRateLimiter(0.1, 6, defaultMaxRateLimitEntries)
+	telemetryLimit := newIPRateLimiter(2.0, 30, defaultMaxRateLimitEntries)
 	assetLimit := newIPRateLimiter(1.0, 30, defaultMaxRateLimitEntries)
 	pageLimit := newIPRateLimiter(2.0, 40, defaultMaxRateLimitEntries)
 	static := staticHandler(cfg.distDir)
 
 	mux.HandleFunc("GET /api/config", sameOrigin(handleClientConfig(cfg, live)))
+	mux.HandleFunc("POST /api/telemetry", telemetryLimit.wrapFunc("telemetry", sameOrigin(handleToolTelemetry(cfg))))
 	mux.HandleFunc("POST /api/images/generate", imgLimit.wrapFunc("images", sameOrigin(images.handleGenerate)))
 	mux.HandleFunc("POST /api/images/edit", imgLimit.wrapFunc("images", sameOrigin(images.handleEdit)))
 	mux.HandleFunc("GET /ws/live", wsLimit.wrapFunc("ws_live", live.handle))

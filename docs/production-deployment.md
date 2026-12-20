@@ -80,6 +80,7 @@ Cloud Run: webmcp-live-byok (1 vCPU, 512 MiB, min=0, max=3, concurrency=40, time
 - `GEMINI_IMAGE_MODEL` (`gemini-nano-banana-2.1`), `GEMINI_IMAGE_MODEL_HIGH` (`gemini-nano-banana-3`)
 - `WEBMCP_OT_TOKEN`: Comma- or space-separated WebMCP Origin Trial tokens (emitted as individual `Origin-Trial` headers).
 - `ALLOWED_ORIGINS`: Optional comma-separated `scheme://host[:port]` allowlist.
+- `ENABLE_TOOL_TELEMETRY`: `true` (default) or `false`; controls the privacy-safe `POST /api/telemetry` beacon for non-Live (`app` / `other_agent`) tool invocations.
 - `LOG_LEVEL`: `info` (default) or `debug` (adds per-turn audio telemetry).
 
 > **Tip — Reusable Subdomain Origin Trial Token:** Registering `https://<parent-domain>` with *"Match all subdomains"* enabled covers every `https://*.<parent-domain>` demo with one token. Store a copy in your password manager (with the expiry date) or in **GCP Secret Manager** (`--set-secrets WEBMCP_OT_TOKEN=webmcp-ot-token:latest`) so multiple Cloud Run services share a single rotation point. Never commit tokens or personal domains to git.
@@ -102,7 +103,8 @@ On Cloud Run (`K_SERVICE != ""`), [`newLogger()`](../main.go) outputs Cloud Logg
 | `session_cap_rejected` | `WARNING` | Concurrent WS cap hit (`reason`: `ip_cap` or `instance_cap`, `429`) |
 | `missing_api_key` | `WARNING` | Request/WS arrived without a client key in `byok` mode (`401` / WS `1007`) |
 | `client_key_disabled` | `WARNING` | Client key sent to a server with BYOK disabled (`403` / WS `1008`) |
-| `session_started` / `session_ended` | `INFO` | Live session lifecycle with `activeSessions` and `durationMs` |
+| `session_started` / `session_ended` | `INFO` | Live session lifecycle with `activeSessions`, `durationMs`, `turns`, `interruptedTurns`, `toolCalls`, `toolCancellations`, and `toolCounts` (via `livebridge v0.7.0`) |
+| `page_tool_invoked` | `INFO` | Privacy-safe beacon (`POST /api/telemetry`) for local UI (`app`) and external WebMCP browser agents (`other_agent`): allowlisted `tool`, `caller`, `ok`, `ms` (zero args or PII) |
 | `image_generated` / `image_call_failed` | `INFO` / `WARNING` | Image proxy timing/size and redacted upstream failures |
 
 ### Useful Cloud Logging Queries
@@ -113,10 +115,15 @@ gcloud logging read \
   'resource.type="cloud_run_revision" AND resource.labels.service_name="webmcp-live-byok" AND jsonPayload.event=("origin_rejected" OR "rate_limited" OR "setup_timeout" OR "session_cap_rejected")' \
   --project="<PROJECT_ID>" --limit=50 --format='table(timestamp,severity,jsonPayload.event,jsonPayload.remoteIP,jsonPayload.bucket,jsonPayload.path)'
 
-# Live session concurrency & duration
+# Live session turns, tool counts & duration
 gcloud logging read \
   'resource.type="cloud_run_revision" AND resource.labels.service_name="webmcp-live-byok" AND jsonPayload.event=("session_started" OR "session_ended")' \
-  --project="<PROJECT_ID>" --limit=50 --format='table(timestamp,jsonPayload.event,jsonPayload.activeSessions,jsonPayload.durationMs,jsonPayload.remoteIP)'
+  --project="<PROJECT_ID>" --limit=50 --format='table(timestamp,jsonPayload.event,jsonPayload.durationMs,jsonPayload.turns,jsonPayload.toolCalls,jsonPayload.toolCounts,jsonPayload.remoteIP)'
+
+# External WebMCP agent & local UI tool usage (POST /api/telemetry beacon)
+gcloud logging read \
+  'resource.type="cloud_run_revision" AND resource.labels.service_name="webmcp-live-byok" AND jsonPayload.event="page_tool_invoked"' \
+  --project="<PROJECT_ID>" --limit=50 --format='table(timestamp,jsonPayload.caller,jsonPayload.tool,jsonPayload.ok,jsonPayload.ms,jsonPayload.remoteIP)'
 
 # Top .wasm egress hits (automatic Google Frontend httpRequest logs)
 gcloud logging read \
