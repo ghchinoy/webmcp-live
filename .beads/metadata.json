@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "server",
+  "dolt_database": "webmcp_live",
+  "project_id": "9d61cca4-5948-4676-9c60-ee4aef9988ef"
+}
