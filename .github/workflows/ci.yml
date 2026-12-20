@@ -38,8 +38,9 @@ jobs:
       - name: Unit tests (race)
         run: go test -race -count=1 .
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
+          version: latest
           args: .
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest .
