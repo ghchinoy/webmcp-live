@@ -243,7 +243,7 @@ write_dashboard_json() {
                       "alignmentPeriod": "60s",
                       "perSeriesAligner": "ALIGN_RATE",
                       "crossSeriesReducer": "REDUCE_SUM",
-                      "groupByFields": ["metric.label.\"response_code_class\""]
+                      "groupByFields": ["metric.label.response_code_class"]
                     }
                   }
                 }
@@ -314,7 +314,7 @@ write_dashboard_json() {
                       "alignmentPeriod": "60s",
                       "perSeriesAligner": "ALIGN_MAX",
                       "crossSeriesReducer": "REDUCE_SUM",
-                      "groupByFields": ["metric.label.\"state\""]
+                      "groupByFields": ["metric.label.state"]
                     }
                   }
                 }
@@ -372,8 +372,8 @@ write_dashboard_json() {
                       "perSeriesAligner": "ALIGN_SUM",
                       "crossSeriesReducer": "REDUCE_SUM",
                       "groupByFields": [
-                        "metric.label.\"tool\"",
-                        "metric.label.\"caller\""
+                        "metric.label.tool",
+                        "metric.label.caller"
                       ]
                     }
                   }
@@ -432,8 +432,8 @@ write_dashboard_json() {
                       "perSeriesAligner": "ALIGN_SUM",
                       "crossSeriesReducer": "REDUCE_SUM",
                       "groupByFields": [
-                        "metric.label.\"path\"",
-                        "metric.label.\"quality\""
+                        "metric.label.path",
+                        "metric.label.quality"
                       ]
                     }
                   }
@@ -463,7 +463,7 @@ write_dashboard_json() {
                       "alignmentPeriod": "300s",
                       "perSeriesAligner": "ALIGN_SUM",
                       "crossSeriesReducer": "REDUCE_SUM",
-                      "groupByFields": ["metric.label.\"event\""]
+                      "groupByFields": ["metric.label.event"]
                     }
                   }
                 }
