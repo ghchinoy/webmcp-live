@@ -248,6 +248,15 @@ else
 fi
 ENV_VARS+="@GEMINI_LIVE_MODEL=${LIVE_MODEL}@GEMINI_IMAGE_MODEL=${IMAGE_MODEL}@GEMINI_IMAGE_MODEL_HIGH=${IMAGE_MODEL_HIGH}@TRUSTED_PROXY_HOPS=${TRUSTED_PROXY_HOPS}"
 
+APP_VERSION="dev"
+if [[ -f "${REPO_ROOT}/VERSION" ]]; then
+  APP_VERSION="v$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
+fi
+APP_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || true)"
+if [[ -n "$APP_COMMIT" ]]; then
+  ENV_VARS+="@APP_COMMIT=${APP_COMMIT}"
+fi
+
 OT_DESC="unchanged"
 if [[ ${#OT_TOKENS[@]} -gt 0 ]]; then
   OT_JOINED="$(IFS=,; echo "${OT_TOKENS[*]}")"
@@ -367,6 +376,7 @@ fi
 
 cat <<PLAN
 WebMCP Live deployment plan
+  Version         : ${APP_VERSION}${APP_COMMIT:+ (${APP_COMMIT})}
   Config file     : ${ENV_FILE:-none}
   Project         : ${PROJECT}
   Region          : ${REGION}

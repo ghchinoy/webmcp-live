@@ -33,7 +33,7 @@ frontend/node_modules:
 
 build: frontend/node_modules
 	cd frontend && npm run build && npm run precompress
-	go build -o webmcp-live .
+	go build -ldflags "-X main.commit=$$(git rev-parse --short HEAD 2>/dev/null || true)" -o webmcp-live .
 
 run: build
 	@set -a; [ -f .env ] && . ./.env; set +a; \

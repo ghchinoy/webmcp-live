@@ -17,6 +17,8 @@
 export type AuthMode = 'vertex' | 'gemini-api' | 'byok';
 
 export interface ServerConfig {
+  version?: string;
+  commit?: string;
   authMode: AuthMode;
   liveBackend: string;
   liveModel: string;

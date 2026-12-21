@@ -769,7 +769,12 @@ export class WebmcpLab extends LitElement {
     const isTaskActive = this.running.length > 0 || this.redoing;
     return html`
       <header>
-        <a class="brand" href="/" @click=${(e: Event) => this.go(e, '/')}><h1>WebMCP × Gemini Live</h1></a>
+        <a
+          class="brand"
+          href="/"
+          title=${this.serverConfig?.version ? `WebMCP × Gemini Live ${this.serverConfig.version}${this.serverConfig.commit ? ` (${this.serverConfig.commit})` : ''}` : 'WebMCP × Gemini Live'}
+          @click=${(e: Event) => this.go(e, '/')}
+        ><h1>WebMCP × Gemini Live</h1></a>
         <a
           class="badge ${this.host.mode}"
           href="/about#4-this-app-the-webmcp-path-vs-the-in-app-registry"
@@ -1081,6 +1086,18 @@ export class WebmcpLab extends LitElement {
     return html`<details>
       <summary><span>WebMCP diagnostics</span>${renderChevron()}</summary>
       <dl class="diag">
+        ${
+          this.serverConfig?.version
+            ? html`<dt>App version</dt>
+                <dd>
+                  ${this.serverConfig.version}${
+                    this.serverConfig.commit
+                      ? ` (${this.serverConfig.commit})`
+                      : ''
+                  }
+                </dd>`
+            : nothing
+        }
         <dt>Active surface</dt>
         <dd>${d.surface} (using ${this.host.mode})</dd>
         <dt>window.toolManager</dt>

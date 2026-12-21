@@ -27,11 +27,15 @@ RUN npm run build && node scripts/precompress.mjs dist/assets
 
 # Stage 2: Go server
 FROM golang:1.27.5-alpine AS backend
+ARG APP_VERSION=""
+ARG APP_COMMIT=""
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
-COPY *.go ./
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o server .
+COPY VERSION *.go ./
+RUN CGO_ENABLED=0 go build -trimpath \
+    -ldflags="-s -w -X main.version=${APP_VERSION} -X main.commit=${APP_COMMIT}" \
+    -o server .
 
 # Stage 3: runtime
 FROM alpine:3.22

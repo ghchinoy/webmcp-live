@@ -1071,3 +1071,55 @@ func TestToolTelemetry(t *testing.T) {
 		}
 	})
 }
+
+func TestAppVersion(t *testing.T) {
+	origVersion, origCommit := version, commit
+	t.Cleanup(func() {
+		version, commit = origVersion, origCommit
+	})
+
+	version = ""
+	if got := appVersion(); !strings.HasPrefix(got, "v") {
+		t.Errorf("embedded appVersion() = %q, want v-prefixed SemVer", got)
+	}
+
+	version = "1.2.3"
+	if got := appVersion(); got != "v1.2.3" {
+		t.Errorf("appVersion(1.2.3) = %q, want v1.2.3", got)
+	}
+
+	version = "v2.0.0"
+	if got := appVersion(); got != "v2.0.0" {
+		t.Errorf("appVersion(v2.0.0) = %q, want v2.0.0", got)
+	}
+
+	commit = ""
+	t.Setenv("APP_COMMIT", "ABCDEF1234567890")
+	if got := appCommit(); got != "abcdef1" {
+		t.Errorf("appCommit(env) = %q, want abcdef1", got)
+	}
+
+	t.Setenv("APP_COMMIT", "not-hex-commit!")
+	if got := shortHexCommit("not-hex-commit!"); got != "" {
+		t.Errorf("shortHexCommit(invalid) = %q, want empty", got)
+	}
+
+	commit = "0123456789ab"
+	if got := appCommit(); got != "0123456789ab" {
+		t.Errorf("appCommit(ldflag) = %q, want 0123456789ab", got)
+	}
+
+	// /api/config exposes version and commit.
+	version = "0.1.0"
+	commit = "a1b2c3d"
+	h := newMux(config{distDir: t.TempDir(), authMode: authModeBYOK}, &imageService{}, &liveBridge{})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	var resp clientConfigResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal /api/config: %v", err)
+	}
+	if resp.Version != "v0.1.0" || resp.Commit != "a1b2c3d" {
+		t.Errorf("/api/config version/commit = (%q, %q), want (v0.1.0, a1b2c3d)", resp.Version, resp.Commit)
+	}
+}

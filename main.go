@@ -304,6 +304,8 @@ func main() {
 	}
 
 	slog.Info("webmcp-live configured",
+		"version", appVersion(),
+		"commit", appCommit(),
 		"authMode", auth.authMode,
 		"allowClientKey", auth.allowClientKey,
 		"liveBackend", liveBackend,
@@ -325,6 +327,8 @@ func main() {
 }
 
 type clientConfigResponse struct {
+	Version           string `json:"version"`
+	Commit            string `json:"commit,omitempty"`
 	AuthMode          string `json:"authMode"`
 	LiveBackend       string `json:"liveBackend"`
 	LiveModel         string `json:"liveModel"`
@@ -355,6 +359,8 @@ func handleClientConfig(cfg config, live *liveBridge) http.HandlerFunc {
 			voice = defaultVoice
 		}
 		_ = json.NewEncoder(w).Encode(clientConfigResponse{
+			Version:           appVersion(),
+			Commit:            appCommit(),
 			AuthMode:          mode,
 			LiveBackend:       backend,
 			LiveModel:         cfg.liveModel,

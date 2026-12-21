@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to `webmcp-live` (`WebMCP × Gemini Live Studio`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-20
+
+### Added
+
+- **Standalone Public Release & BYOK Studio (`main.go`, `live.go`, `images.go`, `frontend/`):**
+  - Voice-driven image studio exposing 17 WebMCP tools (board management, generative image creation/editing via Nano Banana 2.1 / 3, local Canvas text, and `ffmpeg.wasm` edits) to both an in-page Gemini Live voice agent and external browser agents.
+  - Three auth modes (`WEBMCP_AUTH_MODE=byok|gemini-api|vertex`): public Bring-Your-Own-Key mode (keys stored only in browser IndexedDB and forwarded per request, zero-IAM runtime service account, `gemini-4-live` on `v1beta`), server-key Developer API mode, and IAP-protected Vertex AI mode (`gemini-3.8-live` on `v1beta1`).
+  - Selectable voice in Experiment settings (`Callirrhoe` default) and multi-origin `WEBMCP_OT_TOKEN` `Origin-Trial` response header injection.
+- **Dual-Surface W3C WebMCP via `livebridge` `v0.9.0` (`frontend/src/registry.ts`, `frontend/src/app.ts`):**
+  - Supports both the Dec 2026 W3C WebMCP CG draft (`window.toolManager`, `naturalLanguageProperties`, `Tool.execute()`, `toolactivated`/`toolcancel`) and Chrome 154–159 Origin Trial (`document.modelContext`, `executeTool()`), plus an in-app fallback registry.
+  - External browser agent attribution (`other agent`) verified end-to-end with headless `Riptide` and Chrome 159 Origin Trial (flag-off).
+- **Same-Turn Visual Results & Native Session Resumption (`live.go`, `frontend/src/live-client.ts`):**
+  - Inline `FunctionResponse.Parts` snapshots (`VisualResultInlineParts`) so the Live model inspects edited images in the same turn.
+  - Native Gemini Developer API `v1beta` `session_resumption_update` handle persistence and proactive `go_away` reconnect (deferring until active tools finish, with automatic fresh-session fallback).
+- **Privacy-Safe Telemetry & Versioning (`version.go`, `main.go`, `live.go`):**
+  - `livebridge` `SessionStats` (`turns`, `interruptedTurns`, `toolCalls`, `toolCancellations`, `toolCounts`) on `session_ended` Cloud Logging events (zero prompts/args/transcripts).
+  - Fire-and-forget `POST /api/telemetry` beacon (`ENABLE_TOOL_TELEMETRY`, default `true`) recording allowlisted tool names, caller (`app` | `other_agent`), status, and duration.
+  - SemVer versioning via embedded `VERSION` + `-ldflags`/`APP_COMMIT` surfaced in startup logs, `GET /api/config`, and the WebMCP diagnostics panel.
+- **Performance, Security, Accessibility & Operations (`security.go`, `scripts/`, `docs/`):**
+  - Build-time Brotli/Gzip pre-compression (`frontend/scripts/precompress.mjs`) shrinking `ffmpeg-core.wasm` from 30.74 MiB to 7.98 MiB over the wire (~725 ms cold load on Cloud Run).
+  - Right-to-left `X-Forwarded-For` resolution via `TRUSTED_PROXY_HOPS` (`0` local, `1` Cloud Run), strict 32-hex `X-Cloud-Trace-Context` validation, bounded per-IP rate limiters, concurrent WebSocket session caps (20/instance, 2/IP), 10 s WS setup deadline, generic 502 image errors with variadic key redaction, `noDirListingFS` (no `/assets/` directory listings), and AI crawler `robots.txt`.
+  - WCAG 2.2 `<board-thumbs>` semantic `<ul>` with 24×24 px sibling `<button>` delete controls and updated `/about` ("What is WebMCP?") explainer with canonical GitHub `FINDINGS.md` links.
+  - One-time GCP bootstrap (`scripts/setup.sh`), Cloud Run deployment script (`scripts/deploy.sh`), deployment/production guides (`docs/deployment.md`, `docs/production-deployment.md`), and GitHub Actions CI.
+
+[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/ghchinoy/webmcp-live/releases/tag/v0.1.0
