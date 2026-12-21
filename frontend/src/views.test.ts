@@ -63,9 +63,7 @@ describe('board-thumbs', () => {
     const { el } = await mount(40, 'a39');
     const viewport = el.shadowRoot!.querySelector<HTMLElement>('.viewport')!;
     expect(viewport.scrollWidth).toBeGreaterThan(viewport.clientWidth);
-    const sel = el.shadowRoot!.querySelector<HTMLElement>(
-      '[aria-selected="true"]',
-    )!;
+    const sel = el.shadowRoot!.querySelector<HTMLElement>('li[data-selected]')!;
     const inView = () =>
       sel.getBoundingClientRect().right <=
       viewport.getBoundingClientRect().right + 1;
@@ -80,14 +78,21 @@ describe('board-thumbs', () => {
     expect(cs.getPropertyValue('--fade-end').trim()).toBe('0px');
   });
 
-  it('has one tab stop and moves with arrow keys, Home and End', async () => {
+  it('uses roving tabindex and moves with arrow keys, Home and End', async () => {
     const { el, picks } = await mount(5, 'a2');
-    const options = [
-      ...el.shadowRoot!.querySelectorAll<HTMLElement>('[role="option"]'),
+    const list = el.shadowRoot!.querySelector<HTMLUListElement>(
+      'ul[aria-label="Board assets"]',
+    )!;
+    expect(list.hasAttribute('role')).toBe(false);
+    const thumbs = [
+      ...el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.thumb'),
     ];
-    expect(options.filter((o) => o.tabIndex === 0)).toHaveLength(1);
+    expect(thumbs.filter((t) => t.tabIndex === 0)).toHaveLength(1);
+    expect(el.shadowRoot!.querySelectorAll('li[data-selected]')).toHaveLength(
+      1,
+    );
     const key = async (k: string) => {
-      el.shadowRoot!.querySelector('[role="listbox"]')!.dispatchEvent(
+      list.dispatchEvent(
         new KeyboardEvent('keydown', { key: k, bubbles: true }),
       );
       await el.updateComplete;
@@ -99,12 +104,14 @@ describe('board-thumbs', () => {
     await key('ArrowLeft');
     expect(picks).toEqual(['a3', 'a4', 'a4', 'a0', 'a0']);
     await new Promise((r) => setTimeout(r, 0));
-    expect(el.shadowRoot!.activeElement?.getAttribute('data-id')).toBe('a0');
+    const active = el.shadowRoot!.activeElement as HTMLElement | null;
+    expect(active?.classList.contains('thumb')).toBe(true);
+    expect(active?.closest<HTMLElement>('[data-id]')?.dataset.id).toBe('a0');
   });
 });
 
 describe('board-thumbs delete', () => {
-  it('Delete on a focused thumbnail fires delete; the × does too without selecting', async () => {
+  it('Delete on a focused thumbnail fires delete; the × button is accessible, >=24px, and fires delete without selecting', async () => {
     const el = document.createElement('board-thumbs') as BoardThumbs;
     el.assets = [0, 1, 2].map(fake);
     el.selectedId = 'a1';
@@ -118,19 +125,76 @@ describe('board-thumbs delete', () => {
     );
     document.body.append(el);
     await el.updateComplete;
-    const opt = el.shadowRoot!.querySelector<HTMLElement>('[data-id="a1"]')!;
-    expect(opt.getAttribute('aria-keyshortcuts')).toBe('Delete');
-    opt.focus();
-    opt.dispatchEvent(
+    const thumb = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '[data-id="a1"] .thumb',
+    )!;
+    expect(thumb.tagName).toBe('BUTTON');
+    expect(thumb.type).toBe('button');
+    expect(thumb.getAttribute('aria-pressed')).toBe('true');
+    expect(thumb.getAttribute('aria-keyshortcuts')).toBe('Delete');
+    thumb.focus();
+    thumb.dispatchEvent(
       new KeyboardEvent('keydown', {
         key: 'Delete',
         bubbles: true,
         composed: true,
       }),
     );
-    el.shadowRoot!.querySelector<HTMLElement>('[data-id="a2"] .del')!.click();
+
+    const selectedDel = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '[data-id="a1"] .del',
+    )!;
+    expect(selectedDel.tabIndex).toBe(0);
+
+    const del = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '[data-id="a2"] .del',
+    )!;
+    expect(del.tagName).toBe('BUTTON');
+    expect(del.type).toBe('button');
+    expect(del.hasAttribute('aria-hidden')).toBe(false);
+    expect(del.getAttribute('aria-label')).toBe('Delete asset 2');
+    expect(del.tabIndex).toBe(-1);
+    const rect = del.getBoundingClientRect();
+    expect(rect.width).toBeGreaterThanOrEqual(24);
+    expect(rect.height).toBeGreaterThanOrEqual(24);
+
+    del.click();
     expect(deleted).toEqual(['a1', 'a2']);
     expect(selected).toEqual([]);
+  });
+
+  it('refocuses the next thumbnail on keyboard delete and handles deleting the last asset', async () => {
+    const el = document.createElement('board-thumbs') as BoardThumbs;
+    el.assets = [0, 1].map(fake);
+    el.selectedId = 'a0';
+    el.addEventListener('delete', (e) => {
+      const id = (e as CustomEvent<{ id: string }>).detail.id;
+      el.assets = el.assets.filter((a) => a.id !== id);
+      el.selectedId = el.assets[0]?.id ?? null;
+    });
+    document.body.append(el);
+    await el.updateComplete;
+
+    // Keyboard activation of .del (detail === 0) refocuses the next .thumb.
+    const del0 = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '[data-id="a0"] .del',
+    )!;
+    del0.focus();
+    del0.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    await new Promise((r) => setTimeout(r, 80));
+    await el.updateComplete;
+    const active = el.shadowRoot!.activeElement as HTMLElement | null;
+    expect(active?.classList.contains('thumb')).toBe(true);
+    expect(active?.closest<HTMLElement>('[data-id]')?.dataset.id).toBe('a1');
+
+    // Deleting the last remaining asset skips missing focus target without throwing.
+    const del1 = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '[data-id="a1"] .del',
+    )!;
+    del1.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    await new Promise((r) => setTimeout(r, 80));
+    await el.updateComplete;
+    expect(el.shadowRoot!.querySelectorAll('li')).toHaveLength(0);
   });
 });
 
