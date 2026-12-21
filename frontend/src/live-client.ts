@@ -94,6 +94,7 @@ const CLOSE_REASONS: Record<number, string> = {
 export class LiveClient extends EventTarget {
   state: LiveState = 'idle';
   error = '';
+  errorCode = '';
   transcript: TranscriptLine[] = [];
   log: LogEntry[] = [];
   advertised: string[] = [];
@@ -144,6 +145,7 @@ export class LiveClient extends EventTarget {
     if (this.ws) return;
     this.stopping = false;
     this.error = '';
+    this.errorCode = '';
     const conflicts = this.host.diagnostics.conflicts;
     if (conflicts.length) {
       // Another script holds one of our tool names; its description would
@@ -304,6 +306,15 @@ export class LiveClient extends EventTarget {
       case 'status':
         this.addLog({ kind: 'info', text: String(m.message) });
         break;
+      case 'error':
+        this.errorCode = typeof m.code === 'string' ? m.code : '';
+        this.error =
+          typeof m.message === 'string' && m.message.trim()
+            ? m.message.trim()
+            : 'Gemini Live connection failed.';
+        this.addLog({ kind: 'error', text: this.error });
+        this.setState('error');
+        break;
     }
   }
 
@@ -433,7 +444,16 @@ export class LiveClient extends EventTarget {
       this.setState('idle');
       return;
     }
-    this.error = `${CLOSE_REASONS[code] ?? 'Connection lost'}${reason ? `: ${reason}` : ''} (${code})`;
+    // Preserve a structured server error frame (e.g. invalid_api_key) when the
+    // proxy closes the socket immediately afterward with 1006/1008/1011.
+    if (!this.error) {
+      if (code === 1006 && this.options.requiresClientKey) {
+        this.error =
+          'Connection closed before Gemini Live started (1006). Check your network or verify your Gemini API key in API key settings.';
+      } else {
+        this.error = `${CLOSE_REASONS[code] ?? 'Connection lost'}${reason ? `: ${reason}` : ''} (${code})`;
+      }
+    }
     this.setState('error');
   }
 

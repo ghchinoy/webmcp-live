@@ -608,6 +608,16 @@ func TestLiveBridge_ConnectErrorRedactsServerAPIKey(t *testing.T) {
 		t.Fatalf("write setup: %v", err)
 	}
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var errFrame map[string]any
+	if err := ws.ReadJSON(&errFrame); err != nil {
+		t.Fatalf("read error frame: %v", err)
+	}
+	if errFrame["type"] != "error" || errFrame["code"] != "connect_failed" {
+		t.Errorf("error frame = %+v, want type=error code=connect_failed", errFrame)
+	}
+	if strings.Contains(errFrame["message"].(string), serverKey) {
+		t.Errorf("error frame leaked server key: %+v", errFrame)
+	}
 	_, _, err = ws.ReadMessage()
 	var closeErr *websocket.CloseError
 	if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseInternalServerErr || closeErr.Text != "Failed to connect" {
@@ -622,6 +632,53 @@ func TestLiveBridge_ConnectErrorRedactsServerAPIKey(t *testing.T) {
 	if !strings.Contains(logs, "[REDACTED]") {
 		t.Errorf("live connect log missing [REDACTED] marker: %s", logs)
 	}
+}
+
+func TestLiveBridge_InvalidAPIKeySendsStructuredError(t *testing.T) {
+	bridge := &liveBridge{
+		authMode:       authModeBYOK,
+		allowClientKey: true,
+		backend:        backendGeminiAPI,
+		model:          "gemini-4-live",
+		connectorForKey: func(_ string) liveConnector {
+			return &failingConnector{
+				err: errors.New(`failed to receive setup complete: websocket: close 1008 (policy violation): API key not valid. Please pass a valid API key.`),
+			}
+		},
+	}
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		bridge.handle(w, r)
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = ws.Close() }()
+	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}, APIKey: "AIza-deleted-key"}); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var errFrame map[string]any
+	if err := ws.ReadJSON(&errFrame); err != nil {
+		t.Fatalf("read error frame: %v", err)
+	}
+	if errFrame["type"] != "error" || errFrame["code"] != "invalid_api_key" {
+		t.Errorf("error frame = %+v, want type=error code=invalid_api_key", errFrame)
+	}
+	msg, _ := errFrame["message"].(string)
+	if !strings.Contains(msg, "Gemini API key was rejected") {
+		t.Errorf("message = %q, want invalid API key guidance", msg)
+	}
+	_, _, err = ws.ReadMessage()
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != websocket.ClosePolicyViolation {
+		t.Errorf("close err = %v, want 1008 policy violation", err)
+	}
+	<-done
 }
 
 type flakyConnector struct {

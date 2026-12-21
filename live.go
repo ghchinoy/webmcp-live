@@ -311,7 +311,25 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 			"resumptionFallback", resumptionFallback,
 			"err", redactSecret(err.Error(), clientKey, b.serverAPIKey, resumptionHandle),
 		)
-		_ = ws.WriteClose(websocket.CloseInternalServerErr, "Failed to connect")
+		if isInvalidAPIKeyError(err) {
+			_ = ws.WriteJSON(map[string]any{
+				"type":    "error",
+				"code":    "invalid_api_key",
+				"message": "Your Gemini API key was rejected (invalid, expired, or deleted). Update your key in API key settings.",
+			})
+			_ = ws.WriteClose(websocket.ClosePolicyViolation, "Invalid or expired Gemini API key")
+		} else {
+			_ = ws.WriteJSON(map[string]any{
+				"type":    "error",
+				"code":    "connect_failed",
+				"message": "Failed to connect to Gemini Live.",
+			})
+			_ = ws.WriteClose(websocket.CloseInternalServerErr, "Failed to connect")
+		}
+		// Give reverse proxies / browsers a brief moment to receive the error
+		// and close frames before defer closes the underlying TCP connection.
+		_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, _, _ = conn.ReadMessage()
 		return
 	}
 

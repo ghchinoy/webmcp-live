@@ -278,7 +278,17 @@ export class WebmcpLab extends LitElement {
       'running',
       () => (this.running = [...this.host.running]),
     );
-    this.live.addEventListener('change', () => this.tick++);
+    this.live.addEventListener('change', () => {
+      if (
+        this.live.errorCode === 'invalid_api_key' &&
+        this.serverConfig?.allowClientKey
+      ) {
+        this.showApiKeyPanel = true;
+        this.apiKeyNotice =
+          'Your saved Gemini API key was rejected (invalid, expired, or deleted). Paste a valid key above.';
+      }
+      this.tick++;
+    });
     // Calls Live didn't make (this UI, Chrome's agent, DevTools, the console)
     // go into the same log, tagged with who made them.
     this.host.addEventListener('call', (ev) => {
@@ -298,6 +308,15 @@ export class WebmcpLab extends LitElement {
           ? String(e.result.error)
           : `${typeof e.result.asset_id === 'string' ? e.result.asset_id : 'ok'} (${e.ms} ms)`,
       });
+      if (
+        e.result.error &&
+        this.serverConfig?.allowClientKey &&
+        /invalid or expired gemini api key/i.test(String(e.result.error))
+      ) {
+        this.showApiKeyPanel = true;
+        this.apiKeyNotice =
+          'Your saved Gemini API key was rejected (invalid, expired, or deleted). Paste a valid key above.';
+      }
       this.sendToolBeacon(
         e.name,
         e.caller === 'external' ? 'other_agent' : 'app',
@@ -450,6 +469,14 @@ export class WebmcpLab extends LitElement {
     this.revealApiKey = false;
     this.apiKeyNotice = 'Saved to browser IndexedDB.';
     this.showApiKeyPanel = false;
+    if (
+      this.live.errorCode === 'invalid_api_key' ||
+      /api key/i.test(this.live.error)
+    ) {
+      this.live.error = '';
+      this.live.errorCode = '';
+      this.tick++;
+    }
   }
 
   private async clearApiKey(): Promise<void> {
@@ -852,14 +879,32 @@ export class WebmcpLab extends LitElement {
                   <strong>Never stored, cached, or logged on this server.</strong> Saved only in this browser's IndexedDB (<code>webmcp-live-keys</code>) and forwarded ephemerally over TLS to Google's Gemini API (<code>generativelanguage.googleapis.com</code>) for each request or voice session, then discarded immediately.
                 </p>
                 <p class="key-hint">
-                  15 of 17 local board &amp; <code>ffmpeg.wasm</code> tools work with no key; an API key is only needed for voice sessions and AI image generation/editing. You can clear it here anytime or create/revoke a dedicated key in <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
+                  15 of 17 local board &amp; <code>ffmpeg.wasm</code> tools work with no key; an API key is only needed for voice sessions and AI image generation/editing. You can clear it here anytime or create/revoke a dedicated key in <a href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
                   ${this.apiKeyNotice ? html` <strong>${this.apiKeyNotice}</strong>` : nothing}
                 </p>
               </form>
             </section>`
           : nothing
       }
-      ${live.error ? html`<p class="error" role="alert">${live.error}</p>` : nothing}
+      ${
+        live.error
+          ? html`<p class="error" role="alert">
+              ${live.error}${
+                this.serverConfig?.allowClientKey &&
+                (live.errorCode === 'invalid_api_key' ||
+                  live.error.includes('(1006)') ||
+                  /api key/i.test(live.error))
+                  ? html` <a
+                      href="https://aistudio.google.com/api-keys"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      >Manage keys in Google AI Studio →</a
+                    >`
+                  : nothing
+              }
+            </p>`
+          : nothing
+      }
       ${
         live.state === 'live' && live.rejected.length
           ? html`<p class="warn" role="alert">
@@ -1188,6 +1233,7 @@ export class WebmcpLab extends LitElement {
     button.primary:hover:not(:disabled) { filter: brightness(1.06); background: var(--primary); }
     button.stop { background: var(--danger); color: var(--on-danger); border-color: transparent; font-weight: 500; }
     .error { margin: 0; padding: 8px 16px; background: var(--danger-container); color: var(--on-danger-container); }
+    .error a { color: inherit; font-weight: 600; text-underline-offset: 2px; }
     .warn { margin: 0; padding: 8px 16px; background: var(--warn-container); color: var(--on-warn-container); }
     .key-btn { font-size: 12px; padding: 4px 12px; }
     .key-btn.has-key { background: var(--ok-container); color: var(--on-ok-container); border-color: transparent; }

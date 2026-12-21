@@ -232,6 +232,10 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 	if err != nil {
 		safeErr := redactSecret(err.Error(), clientKey, s.serverAPIKey)
 		reqLog.Warn("image call failed", "event", "image_call_failed", "model", model, "clientKeyProvided", clientKey != "", "err", safeErr)
+		if isInvalidAPIKeyError(err) {
+			http.Error(w, "Invalid or expired Gemini API key. Update your key in API key settings.", http.StatusUnauthorized)
+			return
+		}
 		http.Error(w, "image generation failed", http.StatusBadGateway)
 		return
 	}
@@ -281,6 +285,30 @@ func redactSecret(msg string, secrets ...string) string {
 		msg = strings.ReplaceAll(msg, secret, "[REDACTED]")
 	}
 	return msg
+}
+
+// isInvalidAPIKeyError reports whether an upstream Gemini API error indicates
+// a missing, invalid, deleted, expired, or leaked API key so callers can be
+// shown a safe, actionable message without forwarding raw upstream errors.
+func isInvalidAPIKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"api key not valid",
+		"api_key_invalid",
+		"api key expired",
+		"api key has expired",
+		"api_key_expired",
+		"reported as leaked",
+		"api key not found",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // firstInlineImage returns the first non-thought, non-empty inline image blob.

@@ -597,4 +597,20 @@ describe('LiveClient', () => {
     live.stop();
     board.close();
   });
+
+  it('preserves structured server invalid_api_key error even when socket closes with 1006', async () => {
+    const { live, sockets, board } = await setup([]);
+    sockets[0].server({
+      type: 'error',
+      code: 'invalid_api_key',
+      message:
+        'Your Gemini API key was rejected (invalid, expired, or deleted). Update your key in API key settings.',
+    });
+    sockets[0].close(1006);
+    expect(live.state).toBe('error');
+    expect(live.errorCode).toBe('invalid_api_key');
+    expect(live.error).toContain('Gemini API key was rejected');
+    expect(live.error).not.toContain('1006');
+    board.close();
+  });
 });

@@ -1178,3 +1178,29 @@ func TestNormalizeSessionID_AndLogging(t *testing.T) {
 		t.Errorf("malformed sid should be omitted, got %v", badEntry["sid"])
 	}
 }
+
+func TestImage401InvalidAPIKey(t *testing.T) {
+	img := &imageService{
+		authMode:       authModeBYOK,
+		allowClientKey: true,
+		model:          "gemini-nano-banana-2.1",
+		generateForKey: func(_ context.Context, _, _ string, _ []*genai.Part, _ string) (*genai.Blob, error) {
+			return nil, errors.New("Error 400, Message: API key not valid. Please pass a valid API key., Reason: API_KEY_INVALID")
+		},
+	}
+	h := newMux(config{distDir: t.TempDir(), authMode: authModeBYOK}, img, &liveBridge{authMode: authModeBYOK, allowClientKey: true})
+	req := httptest.NewRequest(http.MethodPost, "http://example.test/api/images/generate", strings.NewReader(`{"prompt":"cat"}`))
+	req.Header.Set("Origin", "http://example.test")
+	req.Header.Set("X-Gemini-Api-Key", "AIza-revoked-key")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 (%s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Invalid or expired Gemini API key") {
+		t.Errorf("body = %q, want invalid API key message", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "API_KEY_INVALID") || strings.Contains(w.Body.String(), "AIza-revoked-key") {
+		t.Errorf("body leaked raw upstream detail or secret: %q", w.Body.String())
+	}
+}
