@@ -124,11 +124,11 @@ back as a `FunctionResponse`.
 
 The page uses one of two paths. The **badge in the header** shows which one:
 
-|                                        | **WebMCP path** (badge: _WebMCP: document.modelContext_)                                    | **In-app registry** (badge: _WebMCP unavailable: in-app registry_) |
+|                                        | **WebMCP path** (badge: _WebMCP: window.toolManager_ or _WebMCP: document.modelContext_)    | **In-app registry** (badge: _WebMCP unavailable: in-app registry_) |
 | -------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| When                                   | Chrome 154+ with `#enable-webmcp-testing`, or on an origin with a WebMCP Origin Trial token | Any other browser, or Chrome without the flag/token    |
-| Registration                           | `document.modelContext.registerTool`                                                        | A `Map` inside the page                                |
-| Discovery / calls                      | `getTools()` / `executeTool()`, exactly like a third-party agent                            | Direct function calls                                  |
+| When                                   | Chrome 154+ with `#enable-webmcp-testing`, an Origin Trial token, or a PR #416/`window.toolManager` build | Any other browser, or Chrome without the flag/token    |
+| Registration                           | `window.toolManager.registerTool` (PR #416) or `document.modelContext.registerTool` (OT)    | A `Map` inside the page                                |
+| Discovery / calls                      | `getTools()` + `Tool.execute()` (PR #420) or `executeTool()` (OT), like any third-party agent | Direct function calls                                |
 | Visible to the browser's agent         | **Yes**                                                                                     | No                                                     |
 | `toolchange`                           | From the browser                                                                            | Emitted by the app                                     |
 | Version quirks handled                 | Yes (see §7)                                                                                | n/a                                                    |
@@ -323,7 +323,7 @@ undo stays as the backstop.
 | `getTools()` → `inputSchema`    | **JSON string** (`undefined` if omitted)                                        | **`object?`** (`null` if omitted); `outputSchema` also exposed                                                                                        | **`object?`** (`null` if omitted)                                                                                           |
 | Invocation                      | `executeTool(tool, JSON.stringify(args))`; rejections → `UnknownError`          | `executeTool(tool, argsObject)`; rejections → `OperationError`, stale handle → `NotFoundError`                                                        | `tool.execute(argsObject, { signal })` directly on the `Tool` handle                                                        |
 | Events                          | `toolchange`                                                                    | `toolchange`, `toolactivated`, `toolcancel` on `document.modelContext`                                                                                | `toolchange` on `document.modelContext`; `toolactivated`, `toolcancel` on `window.toolManager`                              |
-| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149–159+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)       | Upcoming browser releases (dual-surface support tracked in [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge)) |
+| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149–159+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)       | Supported via dual-surface [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge) `0.9.0` (ready as Chrome/Edge roll out the split surface) |
 
 A small compatibility shim covers both:
 
@@ -395,14 +395,19 @@ and [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge)).
 - **Native session resumption & `go_away` reconnect (`v1beta`):** `gemini-4-live`
   preserves conversation state across `toolchange` reconnects and server
   rollovers, with automatic fresh-session fallback if a handle expires.
+- **Dual-surface WebMCP ready (`PR #416` & `PR #420`):** powered by
+  `@ghchinoy/livebridge` `0.9.0`, `ToolHost` probes `window.toolManager` +
+  `naturalLanguageProperties` + `Tool.execute()` first, seamlessly falls back to
+  Chrome 154–159 `document.modelContext` + `executeTool()`, and surfaces
+  `toolactivated` / `toolcancel` external-agent lifecycle events in the log.
 - **Tool descriptions steer behaviour:** the agent announces slow tools and
   picks `quality: "high"` only when asked.
 
 **Open**
 
-- **Dual-surface WebMCP adoption (`PR #416` / `PR #420`):** adding
-  `window.toolManager` + `naturalLanguageProperties` and `Tool.execute()`
-  upstream in `@ghchinoy/livebridge` as Chrome/Edge roll out the split surface.
+- **Live browser verification of `window.toolManager` (`PR #416` / `PR #420`):**
+  end-to-end testing once Chrome/Edge ship the split surface in Canary/Origin
+  Trial.
 - **Mid-session tool changes:** how well the model recovers from "turned off"
   errors over a long conversation in `superset` mode.
 - **Barge-in** while a slow tool is running, and duplicate calls (Live

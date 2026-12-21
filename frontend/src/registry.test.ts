@@ -16,7 +16,15 @@
 
 import { describe, expect, it } from 'vitest';
 import { ToolError } from './board';
-import { asObject, type ToolCallEvent, ToolHost } from './registry';
+import {
+  asObject,
+  type ModelContextLike,
+  type Tool,
+  type ToolCallEvent,
+  ToolHost,
+  type ToolLifecycleEvent,
+  type ToolManagerLike,
+} from './registry';
 import { context, FakeModelContext, freshBoard } from './test-utils';
 import type { ToolDef } from './tools';
 
@@ -426,6 +434,101 @@ describe('ToolHost', () => {
     // unregisterAll cleans up all registrations.
     host.unregisterAll();
     expect(await host.list()).toEqual([]);
+    board.close();
+  });
+
+  it('supports Dec 2026 split-surface window.toolManager + Tool.execute() and lifecycle events', async () => {
+    const board = await freshBoard();
+    const registered = new Map<
+      string,
+      {
+        desc: Parameters<ToolManagerLike['registerTool']>[0];
+      }
+    >();
+
+    class FakeToolManager extends EventTarget implements ToolManagerLike {
+      registerTool(
+        desc: Parameters<ToolManagerLike['registerTool']>[0],
+        opts?: { signal?: AbortSignal },
+      ): Promise<void> {
+        registered.set(desc.name, { desc });
+        opts?.signal?.addEventListener('abort', () => {
+          registered.delete(desc.name);
+        });
+        return Promise.resolve();
+      }
+    }
+
+    class FakeSplitModelContext
+      extends EventTarget
+      implements ModelContextLike
+    {
+      async getTools(): Promise<Tool[]> {
+        return [...registered.values()].map(({ desc }) => ({
+          name: desc.name,
+          source: window,
+          naturalLanguageProperties: { ...desc.naturalLanguageProperties },
+          async execute(input, options) {
+            const ev = Object.assign(new Event('toolactivated'), {
+              toolName: desc.name,
+            });
+            tm.dispatchEvent(ev);
+            if (options?.signal?.aborted) {
+              tm.dispatchEvent(
+                Object.assign(new Event('toolcancel'), { toolName: desc.name }),
+              );
+              throw new DOMException('aborted', 'AbortError');
+            }
+            return desc.execute(input ?? {}, options ?? {});
+          },
+        }));
+      }
+    }
+
+    const tm = new FakeToolManager();
+    const mc = new FakeSplitModelContext();
+    const host = new ToolHost((signal) => context(board, undefined, signal), {
+      toolManager: tm,
+      modelContext: mc,
+    });
+
+    expect(host.mode).toBe('webmcp');
+    expect(host.diagnostics.surface).toBe('window.toolManager');
+
+    const lifecycle: string[] = [];
+    host.addEventListener('toolactivated', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      lifecycle.push(`activated:${e.toolName}:${e.caller}`);
+    });
+    host.addEventListener('toolcancel', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      lifecycle.push(`cancel:${e.toolName}:${e.caller}`);
+    });
+
+    await host.register([echo]);
+    const desc = registered.get('list_assets')?.desc;
+    expect(desc?.name).toBe('list_assets');
+    expect(desc?.naturalLanguageProperties.description).toBe('echo');
+
+    const tools = await host.list();
+    expect(tools.map((t) => t.name)).toEqual(['list_assets']);
+
+    const out = await host.call(
+      'list_assets',
+      { a: 1 },
+      new AbortController().signal,
+    );
+    expect(out).toEqual({ echo: { a: 1 } });
+    expect(host.diagnostics.execMethod).toBe('Tool.execute()');
+    expect(lifecycle).toContain('activated:list_assets:app');
+
+    // External caller directly invoking Tool.execute() triggers external lifecycle attribution.
+    const [handle] = await mc.getTools();
+    await handle.execute!({ ext: true });
+    expect(lifecycle).toContain('activated:list_assets:external');
+    expect(host.externalCalls).toBe(1);
+
+    host.unregisterAll();
     board.close();
   });
 });

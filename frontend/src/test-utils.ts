@@ -65,9 +65,10 @@ export function context(
   };
 }
 
-type Execute = Parameters<ModelContextLike['registerTool']>[0]['execute'];
+type LegacyRegisterTool = NonNullable<ModelContextLike['registerTool']>;
+type Execute = Parameters<LegacyRegisterTool>[0]['execute'];
 type RegisteredAnnotations = NonNullable<
-  Parameters<ModelContextLike['registerTool']>[0]['annotations']
+  Parameters<LegacyRegisterTool>[0]['annotations']
 >;
 interface FakeTool {
   name: string;

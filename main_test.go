@@ -53,6 +53,8 @@ func TestStaticHandler_RoutesAndCaching(t *testing.T) {
 		{"/favicon.ico", "<svg/>", "max-age=86400", 200},
 		{"/robots.txt", "PerplexityBot", "max-age=86400", 200},
 		{"/assets/core-abc.wasm", "wasm", "immutable", 200},
+		{"/assets/", "", "", 404},
+		{"/assets", "", "", 404},
 		{"/missing.txt", "", "", 404}, // http.Error drops Cache-Control
 	} {
 		w := httptest.NewRecorder()

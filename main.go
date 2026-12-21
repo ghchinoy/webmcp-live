@@ -476,12 +476,30 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 // spaRoutes are client-side views served by index.html.
 var spaRoutes = map[string]bool{"/": true, "/about": true}
 
+// noDirListingFS wraps an http.FileSystem and hides directories so
+// http.FileServer returns 404 instead of an HTML directory listing for paths
+// such as /assets/.
+type noDirListingFS struct{ fs http.FileSystem }
+
+func (n noDirListingFS) Open(name string) (http.File, error) {
+	f, err := n.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		_ = f.Close()
+		return nil, os.ErrNotExist
+	}
+	return f, nil
+}
+
 // staticHandler serves the built frontend. Vite's hashed /assets/* files
 // (including the 32 MB ffmpeg.wasm core) are cached for a year and served from
 // build-time pre-compressed .br / .gz siblings when accepted by the browser;
 // index.html and SPA routes are revalidated so a deploy shows up immediately.
 func staticHandler(dir string) http.Handler {
-	files := http.FileServer(http.Dir(dir))
+	files := http.FileServer(noDirListingFS{http.Dir(dir)})
 	index := filepath.Join(dir, "index.html")
 	favicon := filepath.Join(dir, "favicon.svg")
 	cleanDir := filepath.Clean(dir)
@@ -502,6 +520,10 @@ func staticHandler(dir string) http.Handler {
 			w.Header().Set("Cache-Control", "public, max-age=86400")
 			files.ServeHTTP(w, r)
 		case strings.HasPrefix(r.URL.Path, "/assets/"):
+			if strings.HasSuffix(r.URL.Path, "/") {
+				http.NotFound(w, r)
+				return
+			}
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			w.Header().Add("Vary", "Accept-Encoding")
 			if servePrecompressedAsset(w, r, cleanDir) {

@@ -37,7 +37,7 @@ import {
   withApiKeyHeader,
 } from './key-store';
 import { type AudioIO, LiveClient, type ToolChangePolicy } from './live-client';
-import { ToolCallEvent, ToolHost } from './registry';
+import { ToolCallEvent, ToolHost, ToolLifecycleEvent } from './registry';
 import { nearestAspect, TOOLS } from './tools';
 
 /**
@@ -302,6 +302,28 @@ export class WebmcpLab extends LitElement {
         !e.result.error,
         e.ms,
       );
+    });
+    this.host.addEventListener('toolactivated', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      if (e.caller === 'external') {
+        this.live.addLog({
+          kind: 'info',
+          name: e.toolName,
+          caller: 'external',
+          text: `${e.toolName} activated`,
+        });
+      }
+    });
+    this.host.addEventListener('toolcancel', (ev) => {
+      const e = ev as ToolLifecycleEvent;
+      if (e.caller === 'external') {
+        this.live.addLog({
+          kind: 'cancel',
+          name: e.toolName,
+          caller: 'external',
+          text: `${e.toolName} cancelled`,
+        });
+      }
     });
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('keydown', this.onUndoKey);
@@ -754,7 +776,7 @@ export class WebmcpLab extends LitElement {
           title="How tools are registered and called (opens the explainer)"
           @click=${(e: Event) => this.go(e, '/about#4-this-app-the-webmcp-path-vs-the-in-app-registry')}
         >
-          ${this.host.mode === 'webmcp' ? 'WebMCP: document.modelContext' : 'WebMCP unavailable: in-app registry'}
+          ${this.host.mode === 'webmcp' ? `WebMCP: ${this.host.diagnostics.surface}` : 'WebMCP unavailable: in-app registry'}
         </a>
         <span class="spacer"></span>
         <nav aria-label="Views">
@@ -1054,18 +1076,23 @@ export class WebmcpLab extends LitElement {
 
   private renderDiagnostics() {
     const d = this.host.diagnostics;
+    const tm = (window as unknown as { toolManager?: unknown }).toolManager;
     const mc = (document as unknown as { modelContext?: unknown }).modelContext;
     return html`<details>
       <summary><span>WebMCP diagnostics</span>${renderChevron()}</summary>
       <dl class="diag">
+        <dt>Active surface</dt>
+        <dd>${d.surface} (using ${this.host.mode})</dd>
+        <dt>window.toolManager</dt>
+        <dd>${tm ? 'present' : 'absent'}</dd>
         <dt>document.modelContext</dt>
-        <dd>${mc ? 'present' : 'absent'} (using ${this.host.mode})</dd>
+        <dd>${mc ? 'present' : 'absent'}</dd>
         <dt>Chrome</dt>
         <dd>${/Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? 'n/a'}</dd>
         <dt>getTools() inputSchema type</dt>
         <dd>${d.schemaType || 'not listed yet'}</dd>
-        <dt>executeTool() argument form</dt>
-        <dd>${d.argsForm ?? 'no call yet'}</dd>
+        <dt>Execution path</dt>
+        <dd>${d.execMethod ?? 'no call yet'}${d.argsForm ? ` (${d.argsForm} args)` : ''}</dd>
         ${d.firstError ? html`<dt>First form rejected</dt><dd>${d.firstError}</dd>` : nothing}
         ${d.dropped.length ? html`<dt>Dropped by the page</dt><dd>${d.dropped.join('; ')}</dd>` : nothing}
         ${d.conflicts.length ? html`<dt>Name conflicts</dt><dd class="bad">${d.conflicts.join('; ')}</dd>` : nothing}

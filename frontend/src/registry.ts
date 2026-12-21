@@ -18,12 +18,18 @@ import {
   annotationsFor,
   asObject,
   canonicalJSON,
+  detectWebmcpSurface,
   type ModelContextLike,
   nativeModelContext,
+  type ToolManagerLike,
   type WebmcpCaller,
   WebmcpCallEvent,
   type WebmcpDiagnostics,
+  type WebmcpExecMethod,
+  WebmcpLifecycleEvent,
   type WebmcpRegisteredTool,
+  type WebmcpSurface,
+  type WebmcpSurfaceInit,
   type WebmcpToolInfo,
   WebmcpToolHost,
   type WebmcpToolResult,
@@ -34,10 +40,16 @@ export {
   annotationsFor,
   asObject,
   canonicalJSON,
+  detectWebmcpSurface,
   type ModelContextLike,
   nativeModelContext,
+  type ToolManagerLike,
   WebmcpCallEvent as ToolCallEvent,
+  WebmcpLifecycleEvent as ToolLifecycleEvent,
   type WebmcpDiagnostics,
+  type WebmcpExecMethod,
+  type WebmcpSurface,
+  type WebmcpSurfaceInit,
 };
 
 export type RegisteredTool = WebmcpRegisteredTool;
@@ -48,8 +60,9 @@ export type Caller = WebmcpCaller;
 
 /**
  * ToolHost registers the app's tools and lets an in-page agent discover and
- * call them through shared `WebmcpToolHost` (supporting both native
- * `document.modelContext` and an in-app fallback registry).
+ * call them through shared `WebmcpToolHost` (supporting Dec 2026 W3C WebMCP
+ * `window.toolManager` + `Tool.execute()`, Chrome 154–159
+ * `document.modelContext`, and an in-app fallback registry).
  */
 export class ToolHost extends WebmcpToolHost<ToolContext> {
   override register(defs: readonly ToolDef[]): Promise<void> {
