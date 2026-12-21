@@ -56,6 +56,8 @@ export interface LiveOptions {
   getApiKey?: () => string;
   /** True when the server requires a client-supplied API key (BYOK mode). */
   requiresClientKey?: boolean;
+  /** Ephemeral per-tab session ID for privacy-safe log correlation. */
+  sid?: string;
 }
 
 type SocketFactory = (url: string) => WebSocket;
@@ -174,6 +176,7 @@ export class LiveClient extends EventTarget {
           seeResults: this.options.seeResults,
           ...(apiKey ? { apiKey } : {}),
           ...(handle ? { resumptionHandle: handle } : {}),
+          ...(this.options.sid ? { sid: this.options.sid } : {}),
         }),
       );
     };

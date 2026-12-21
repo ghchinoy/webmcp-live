@@ -154,6 +154,7 @@ type setupMessage struct {
 	SeeResults       bool       `json:"seeResults"`
 	APIKey           string     `json:"apiKey,omitempty"`
 	ResumptionHandle string     `json:"resumptionHandle,omitempty"`
+	SID              string     `json:"sid,omitempty"`
 }
 
 func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +233,10 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 	ws.SetReadLimit(maxMessageBytes)
+
+	if sid := normalizeSessionID(setup.SID); sid != "" && normalizeSessionID(r.Header.Get("X-Session-Id")) == "" {
+		reqLog = reqLog.With("sid", sid)
+	}
 
 	clientKey := strings.TrimSpace(setup.APIKey)
 	if clientKey != "" && !b.allowClientKey {

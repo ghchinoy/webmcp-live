@@ -484,7 +484,7 @@ func TestLiveBridge_SessionEndedLogsStats(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}}); err != nil {
+	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}, SID: "DEAD1234"}); err != nil {
 		t.Fatalf("write setup: %v", err)
 	}
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -564,6 +564,9 @@ func TestLiveBridge_SessionEndedLogsStats(t *testing.T) {
 	if !ok || counts["crop_image"] != float64(1) {
 		t.Errorf("toolCounts = %#v, want map[crop_image:1]", ended["toolCounts"])
 	}
+	if ended["sid"] != "dead1234" {
+		t.Errorf("session_ended sid = %v, want dead1234", ended["sid"])
+	}
 }
 
 type failingConnector struct {
@@ -601,7 +604,7 @@ func TestLiveBridge_ConnectErrorRedactsServerAPIKey(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer func() { _ = ws.Close() }()
-	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}}); err != nil {
+	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}, SID: "DEAD1234"}); err != nil {
 		t.Fatalf("write setup: %v", err)
 	}
 	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))

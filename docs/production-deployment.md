@@ -146,6 +146,8 @@ This creates (or updates in place):
 - **4 low-cardinality log-based counter metrics** (`webmcp_live_page_tool_invocations`, `webmcp_live_voice_sessions`, `webmcp_live_image_generations`, `webmcp_live_security_events`)
 - **A 3-row Cloud Monitoring dashboard** (`WebMCP × Gemini Live (<service>)`) combining built-in Cloud Run charts (request rate by status, p50/p95 latency, instance count, 5m egress bytes), the 4 WebMCP/Gemini charts, and 3 embedded Cloud Logging Logs Panels (`session_ended`, `page_tool_invoked`, `severity>=WARNING`), printing the direct Cloud Console URL on completion.
 
+See [**Cloud Observability Dashboard & Session Guide**](observability.md) for a widget-by-widget walkthrough, how Voice vs. App UI vs. External Agents map to each chart, and how to trace unique tab sessions via the ephemeral per-tab `sid`.
+
 ---
 
 ## 4. Alerts & Billing Guardrails (`$0` Setup — Do Before Public Launch)

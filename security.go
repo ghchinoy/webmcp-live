@@ -143,13 +143,39 @@ func normalizeTraceID(raw string) (string, bool) {
 	return string(buf[:]), true
 }
 
-// requestLogger returns a slog.Logger enriched with remoteIP, path, and Cloud
-// Trace correlation fields extracted from X-Cloud-Trace-Context when present
-// and valid.
+// normalizeSessionID validates an ephemeral per-tab session ID (8–16 ASCII hex
+// characters, generated in browser memory per page load) and returns it
+// lowercased. Invalid or oversized values return "".
+func normalizeSessionID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) < 8 || len(s) > 16 {
+		return ""
+	}
+	var buf [16]byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
+			buf[i] = c
+		case c >= 'A' && c <= 'F':
+			buf[i] = c + ('a' - 'A')
+		default:
+			return ""
+		}
+	}
+	return string(buf[:len(s)])
+}
+
+// requestLogger returns a slog.Logger enriched with remoteIP, path, optional
+// ephemeral per-tab sid (X-Session-Id), and Cloud Trace correlation fields
+// extracted from X-Cloud-Trace-Context when present and valid.
 func requestLogger(r *http.Request) *slog.Logger {
 	attrs := []any{
 		"remoteIP", clientIP(r),
 		"path", r.URL.Path,
+	}
+	if sid := normalizeSessionID(r.Header.Get("X-Session-Id")); sid != "" {
+		attrs = append(attrs, "sid", sid)
 	}
 	if traceHeader := strings.TrimSpace(r.Header.Get("X-Cloud-Trace-Context")); traceHeader != "" {
 		traceID, _, _ := strings.Cut(traceHeader, "/")

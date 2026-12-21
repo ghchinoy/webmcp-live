@@ -227,6 +227,19 @@ write_dashboard_json() {
       {
         "xPos": 0,
         "yPos": 0,
+        "width": 12,
+        "height": 2,
+        "widget": {
+          "title": "Dashboard Guide",
+          "text": {
+            "content": "**Callers:** Voice sessions (\`/ws/live\`) → *Voice Sessions* & *Voice Session Summaries* (\`session_ended\`). App UI (\`app\`) & external WebMCP agents (\`other_agent\`, e.g. Riptide) → *Page Tool Invocations* & *Recent Tool Invocations* (\`page_tool_invoked\`). All image calls → *Image Generations & Edits*. Correlate a single tab visit via ephemeral \`jsonPayload.sid\` (zero cookies/PII). Full widget guide: [docs/observability.md](https://github.com/ghchinoy/webmcp-live/blob/main/docs/observability.md)",
+            "format": "MARKDOWN"
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 2,
         "width": 6,
         "height": 4,
         "widget": {
@@ -255,7 +268,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 6,
-        "yPos": 0,
+        "yPos": 2,
         "width": 6,
         "height": 4,
         "widget": {
@@ -297,7 +310,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 0,
-        "yPos": 4,
+        "yPos": 6,
         "width": 6,
         "height": 4,
         "widget": {
@@ -326,7 +339,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 6,
-        "yPos": 4,
+        "yPos": 6,
         "width": 6,
         "height": 4,
         "widget": {
@@ -354,7 +367,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 0,
-        "yPos": 8,
+        "yPos": 10,
         "width": 6,
         "height": 4,
         "widget": {
@@ -386,7 +399,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 6,
-        "yPos": 8,
+        "yPos": 10,
         "width": 6,
         "height": 4,
         "widget": {
@@ -414,7 +427,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 0,
-        "yPos": 12,
+        "yPos": 14,
         "width": 6,
         "height": 4,
         "widget": {
@@ -446,7 +459,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 6,
-        "yPos": 12,
+        "yPos": 14,
         "width": 6,
         "height": 4,
         "widget": {
@@ -475,7 +488,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 0,
-        "yPos": 16,
+        "yPos": 18,
         "width": 12,
         "height": 5,
         "widget": {
@@ -488,7 +501,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 0,
-        "yPos": 21,
+        "yPos": 23,
         "width": 6,
         "height": 5,
         "widget": {
@@ -501,7 +514,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 6,
-        "yPos": 21,
+        "yPos": 23,
         "width": 6,
         "height": 5,
         "widget": {

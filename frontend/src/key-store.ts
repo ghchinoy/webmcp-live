@@ -129,12 +129,37 @@ export class ApiKeyStore {
 }
 
 /**
- * Wraps `fetch` so same-origin `/api/images/*` calls carry the BYOK key in the
- * `X-Gemini-Api-Key` header (never in URL query parameters).
+ * Generates an ephemeral 8-hex-character per-tab session ID stored strictly in
+ * memory (never persisted to cookies, localStorage, or IndexedDB; resets on
+ * page reload) so Cloud Logging can group calls from one open tab without
+ * cross-visit tracking or PII.
+ */
+export function createTabSessionId(): string {
+  const bytes = new Uint8Array(4);
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.getRandomValues === 'function'
+  ) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export const TAB_SESSION_ID = createTabSessionId();
+
+/**
+ * Wraps `fetch` so same-origin `/api/images/*` calls carry the ephemeral
+ * `X-Session-Id` header and (when set) the BYOK key in `X-Gemini-Api-Key`
+ * (never in URL query parameters).
  */
 export function withApiKeyHeader(
   baseFetch: typeof fetch,
   getApiKey: () => string,
+  sessionId: string = TAB_SESSION_ID,
 ): typeof fetch {
   return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const urlStr =
@@ -143,10 +168,15 @@ export function withApiKeyHeader(
         : input instanceof URL
           ? input.pathname
           : input.url;
-    const key = getApiKey().trim();
-    if (key && urlStr.startsWith('/api/images/')) {
+    if (urlStr.startsWith('/api/images/')) {
       const headers = new Headers(init?.headers);
-      headers.set('X-Gemini-Api-Key', key);
+      if (sessionId) {
+        headers.set('X-Session-Id', sessionId);
+      }
+      const key = getApiKey().trim();
+      if (key) {
+        headers.set('X-Gemini-Api-Key', key);
+      }
       return baseFetch(input, { ...init, headers });
     }
     return baseFetch(input, init);

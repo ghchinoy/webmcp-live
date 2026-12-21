@@ -15,9 +15,21 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { ApiKeyStore, maskApiKey, withApiKeyHeader } from './key-store';
+import {
+  ApiKeyStore,
+  createTabSessionId,
+  maskApiKey,
+  withApiKeyHeader,
+} from './key-store';
 
 describe('ApiKeyStore (IndexedDB)', () => {
+  it('generates ephemeral 8-hex tab session IDs', () => {
+    const a = createTabSessionId();
+    const b = createTabSessionId();
+    expect(a).toMatch(/^[0-9a-f]{8}$/);
+    expect(b).toMatch(/^[0-9a-f]{8}$/);
+  });
+
   it('persists, reloads, and clears a Gemini API key in IndexedDB', async () => {
     const dbName = `webmcp-key-test-${crypto.randomUUID()}`;
     const store1 = new ApiKeyStore(dbName);
@@ -41,18 +53,27 @@ describe('ApiKeyStore (IndexedDB)', () => {
     expect(maskApiKey('AIzaSyTestExampleKey9876')).toBe('AIza••••9876');
   });
 
-  it('injects X-Gemini-Api-Key only on same-origin /api/images/ calls', async () => {
-    const calls: { url: string; header: string | null }[] = [];
+  it('injects X-Gemini-Api-Key and X-Session-Id only on same-origin /api/images/ calls', async () => {
+    const calls: {
+      url: string;
+      header: string | null;
+      sid: string | null;
+    }[] = [];
     const fakeFetch: typeof fetch = async (input, init) => {
       const headers = new Headers(init?.headers);
       calls.push({
         url: String(input),
         header: headers.get('X-Gemini-Api-Key'),
+        sid: headers.get('X-Session-Id'),
       });
       return new Response('{}', { status: 200 });
     };
 
-    const wrapped = withApiKeyHeader(fakeFetch, () => 'AIza-header-key');
+    const wrapped = withApiKeyHeader(
+      fakeFetch,
+      () => 'AIza-header-key',
+      'a1b2c3d4',
+    );
     await wrapped('/api/images/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -62,8 +83,16 @@ describe('ApiKeyStore (IndexedDB)', () => {
     });
 
     expect(calls).toEqual([
-      { url: '/api/images/generate', header: 'AIza-header-key' },
-      { url: 'https://other.example/api/images/generate', header: null },
+      {
+        url: '/api/images/generate',
+        header: 'AIza-header-key',
+        sid: 'a1b2c3d4',
+      },
+      {
+        url: 'https://other.example/api/images/generate',
+        header: null,
+        sid: null,
+      },
     ]);
   });
 });

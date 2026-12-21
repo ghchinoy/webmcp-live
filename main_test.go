@@ -1123,3 +1123,58 @@ func TestAppVersion(t *testing.T) {
 		t.Errorf("/api/config version/commit = (%q, %q), want (v0.1.0, a1b2c3d)", resp.Version, resp.Commit)
 	}
 }
+
+func TestNormalizeSessionID_AndLogging(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"A1B2C3D4", "a1b2c3d4"},
+		{"deadbeef01234567", "deadbeef01234567"},
+		{"short77", ""},
+		{"0123456789abcdef0", ""},
+		{"bad-char!", ""},
+		{"", ""},
+	} {
+		if got := normalizeSessionID(tc.in); got != tc.want {
+			t.Errorf("normalizeSessionID(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	h := newMux(config{distDir: t.TempDir()}, &imageService{}, &liveBridge{})
+	req := httptest.NewRequest(http.MethodPost, "http://example.test/api/telemetry", strings.NewReader(`{"tool":"crop_image","caller":"other_agent","ok":true,"ms":18,"sid":"CAFEBABE"}`))
+	req.Header.Set("Origin", "http://example.test")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", w.Code)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("unmarshal log: %v", err)
+	}
+	if entry["sid"] != "cafebabe" {
+		t.Errorf("logged sid = %v, want cafebabe", entry["sid"])
+	}
+
+	// Malformed sid is silently omitted (no log injection).
+	buf.Reset()
+	reqBad := httptest.NewRequest(http.MethodPost, "http://example.test/api/telemetry", strings.NewReader(`{"tool":"crop_image","caller":"app","ok":true,"ms":5,"sid":"../evil"}`))
+	reqBad.Header.Set("Origin", "http://example.test")
+	wBad := httptest.NewRecorder()
+	h.ServeHTTP(wBad, reqBad)
+	if wBad.Code != http.StatusNoContent {
+		t.Fatalf("bad sid status = %d, want 204", wBad.Code)
+	}
+	var badEntry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &badEntry); err != nil {
+		t.Fatalf("unmarshal log: %v", err)
+	}
+	if _, exists := badEntry["sid"]; exists {
+		t.Errorf("malformed sid should be omitted, got %v", badEntry["sid"])
+	}
+}

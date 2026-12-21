@@ -34,6 +34,7 @@ import {
   ApiKeyStore,
   maskApiKey,
   type ServerConfig,
+  TAB_SESSION_ID,
   withApiKeyHeader,
 } from './key-store';
 import { type AudioIO, LiveClient, type ToolChangePolicy } from './live-client';
@@ -262,6 +263,7 @@ export class WebmcpLab extends LitElement {
     getApiKey: () =>
       this.serverConfig?.allowClientKey ? this.savedApiKey : '',
     requiresClientKey: false,
+    sid: TAB_SESSION_ID,
   });
   private urls = new Map<string, string>();
 
@@ -424,6 +426,7 @@ export class WebmcpLab extends LitElement {
         caller,
         ok,
         ms: Math.max(0, Math.round(ms)),
+        sid: TAB_SESSION_ID,
       });
       navigator.sendBeacon(
         '/api/telemetry',
@@ -1098,6 +1101,8 @@ export class WebmcpLab extends LitElement {
                 </dd>`
             : nothing
         }
+        <dt>Tab session</dt>
+        <dd>${TAB_SESSION_ID} (ephemeral)</dd>
         <dt>Active surface</dt>
         <dd>${d.surface} (using ${this.host.mode})</dd>
         <dt>window.toolManager</dt>

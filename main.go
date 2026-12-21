@@ -384,6 +384,7 @@ type toolTelemetryEvent struct {
 	Caller string `json:"caller"`
 	OK     bool   `json:"ok"`
 	Ms     int64  `json:"ms"`
+	SID    string `json:"sid,omitempty"`
 }
 
 // handleToolTelemetry accepts privacy-safe, allowlisted page-tool usage beacons
@@ -417,7 +418,11 @@ func handleToolTelemetry(cfg config) http.HandlerFunc {
 		} else if ev.Ms > maxTelemetryMs {
 			ev.Ms = maxTelemetryMs
 		}
-		requestLogger(r).Info("page tool invoked",
+		log := requestLogger(r)
+		if sid := normalizeSessionID(ev.SID); sid != "" && normalizeSessionID(r.Header.Get("X-Session-Id")) == "" {
+			log = log.With("sid", sid)
+		}
+		log.Info("page tool invoked",
 			"event", "page_tool_invoked",
 			"tool", ev.Tool,
 			"caller", ev.Caller,
