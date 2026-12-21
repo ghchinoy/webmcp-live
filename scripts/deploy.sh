@@ -45,6 +45,9 @@ Usage: ./scripts/deploy.sh [options]
                             ALLOWED_ORIGINS). Only needed if a proxy/CDN rewrites the Host header
                             (Cloud Run domain mappings preserve Host). Kept across redeploys when omitted.
   --clear-allowed-origins   Remove ALLOWED_ORIGINS from the service
+  --trusted-proxy-hops N    Trusted reverse proxies appending to X-Forwarded-For (env
+                            TRUSTED_PROXY_HOPS; default 1 for direct Cloud Run behind Google
+                            Frontend, set to 2 behind an external Cloud Load Balancer).
   --ot-token TOKEN          WebMCP Origin Trial token; repeat once per origin (run.app URL, custom
                             domain). Env WEBMCP_OT_TOKEN takes a comma-separated list. Replaces
                             the stored list; kept across redeploys when omitted.
@@ -118,6 +121,7 @@ IAP_USERS="${IAP_USERS:-}"
 IAP_USERS_EXPLICIT=false
 ALLOWED_ORIGINS="${ALLOWED_ORIGINS:-}"
 CLEAR_ALLOWED_ORIGINS=false
+TRUSTED_PROXY_HOPS="${TRUSTED_PROXY_HOPS:-1}"
 OT_TOKENS=()
 if [[ -n "${WEBMCP_OT_TOKEN:-}" ]]; then
   # shellcheck disable=SC2206 # split on commas/whitespace
@@ -151,6 +155,7 @@ while [[ $# -gt 0 ]]; do
     --iap-users) IAP_USERS="${2-}"; IAP_USERS_EXPLICIT=true; shift 2 ;;
     --allowed-origins) ALLOWED_ORIGINS="${2:?}"; shift 2 ;;
     --clear-allowed-origins) CLEAR_ALLOWED_ORIGINS=true; shift ;;
+    --trusted-proxy-hops) TRUSTED_PROXY_HOPS="${2:?}"; shift 2 ;;
     --ot-token) OT_TOKENS+=("${2:?}"); shift 2 ;;
     --domain) DOMAIN="${2:?}"; shift 2 ;;
     --clear-ot-token) CLEAR_OT=true; shift ;;
@@ -191,6 +196,9 @@ if [[ -n "$CONCURRENCY" && ! "$CONCURRENCY" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   die "--timeout must be a positive integer (got '${TIMEOUT}')"
+fi
+if [[ ! "$TRUSTED_PROXY_HOPS" =~ ^[0-9]+$ ]]; then
+  die "--trusted-proxy-hops must be a non-negative integer (got '${TRUSTED_PROXY_HOPS}')"
 fi
 if [[ -z "$LIVE_MODEL" ]]; then
   if [[ "$AUTH_MODE" == "byok" ]]; then
@@ -238,7 +246,7 @@ if [[ "$AUTH_MODE" == "byok" ]]; then
 else
   ENV_VARS+="@GOOGLE_CLOUD_PROJECT=${PROJECT}@GOOGLE_CLOUD_LOCATION=${REGION}@GEMINI_IMAGE_LOCATION=${IMAGE_LOCATION}"
 fi
-ENV_VARS+="@GEMINI_LIVE_MODEL=${LIVE_MODEL}@GEMINI_IMAGE_MODEL=${IMAGE_MODEL}@GEMINI_IMAGE_MODEL_HIGH=${IMAGE_MODEL_HIGH}"
+ENV_VARS+="@GEMINI_LIVE_MODEL=${LIVE_MODEL}@GEMINI_IMAGE_MODEL=${IMAGE_MODEL}@GEMINI_IMAGE_MODEL_HIGH=${IMAGE_MODEL_HIGH}@TRUSTED_PROXY_HOPS=${TRUSTED_PROXY_HOPS}"
 
 OT_DESC="unchanged"
 if [[ ${#OT_TOKENS[@]} -gt 0 ]]; then
@@ -369,6 +377,7 @@ WebMCP Live deployment plan
   Access          : ${ACCESS_DESC}
   Resources       : ${CPU} vCPU, ${MEMORY}, timeout ${TIMEOUT}s, concurrency ${CONCURRENCY:-default}, max-instances ${MAX_INSTANCES:-default}
   Allowed origins : ${ALLOWED_ORIGINS_DESC}
+  Trusted proxies : ${TRUSTED_PROXY_HOPS} hop(s)
   Origin Trial    : ${OT_DESC}
   Custom domain   : ${DOMAIN:-none}${DOMAIN:+ (${DOMAIN_DESC})}
   Service account : ${SA_NOTE}

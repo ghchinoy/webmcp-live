@@ -19,6 +19,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -57,9 +58,14 @@ type config struct {
 	otTokens          []string
 	distDir           string
 	disableTelemetry  bool
+	trustedProxyHops  int
 }
 
-func loadConfig() config {
+func loadConfig() (config, error) {
+	trustedHops, err := parseTrustedProxyHops(os.Getenv("TRUSTED_PROXY_HOPS"))
+	if err != nil {
+		return config{}, err
+	}
 	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 	if apiKey == "" {
 		apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
@@ -94,7 +100,20 @@ func loadConfig() config {
 		otTokens:         splitTokens(os.Getenv("WEBMCP_OT_TOKEN")),
 		distDir:          envOr("DIST_DIR", "frontend/dist"),
 		disableTelemetry: !parseBoolEnvDefault(os.Getenv("ENABLE_TOOL_TELEMETRY"), true),
+		trustedProxyHops: trustedHops,
+	}, nil
+}
+
+func parseTrustedProxyHops(v string) (int, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
 	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid TRUSTED_PROXY_HOPS %q: must be a non-negative integer", v)
+	}
+	return n, nil
 }
 
 func parseBoolEnv(v string) bool {
@@ -240,7 +259,12 @@ func buildServerPools(cfg config, auth resolvedAuth) (liveClients, imageClients 
 
 func main() {
 	slog.SetDefault(newLogger())
-	cfg := loadConfig()
+	cfg, err := loadConfig()
+	if err != nil {
+		slog.Error("invalid configuration", "err", err)
+		os.Exit(1)
+	}
+	setTrustedProxyHops(cfg.trustedProxyHops)
 	auth, err := resolveAuthMode(cfg)
 	if err != nil {
 		slog.Error("invalid backend credentials", "authMode", cfg.authMode, "liveModel", cfg.liveModel, "liveBackend", cfg.liveBackend, "hint", "set GOOGLE_CLOUD_PROJECT for Vertex AI (vertex), GEMINI_API_KEY for Developer API (gemini-api), or WEBMCP_AUTH_MODE=byok for browser-stored API keys")
@@ -290,6 +314,7 @@ func main() {
 		"imageModel", cfg.imageModel,
 		"imageModelHigh", cfg.imageModelHigh,
 		"originTrialTokens", len(cfg.otTokens),
+		"trustedProxyHops", cfg.trustedProxyHops,
 	)
 	srv := livebridge.NewHTTPServer(":"+cfg.port, newMux(cfg, images, live))
 	slog.Info("listening", "url", "http://localhost:"+cfg.port)

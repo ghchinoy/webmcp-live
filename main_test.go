@@ -586,25 +586,218 @@ func TestIPRateLimiter(t *testing.T) {
 		t.Errorf("buckets len = %d, want <= 3", got)
 	}
 
-	// HTTP middleware returns 429 + Retry-After.
+	// HTTP middleware returns 429 + Retry-After and ignores spoofed XFF when TRUSTED_PROXY_HOPS=0.
+	setTrustedProxyHops(0)
 	h := lim.wrapFunc("test", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	for i := 0; i < 2; i++ {
+	for i, spoofed := range []string{"203.0.113.1, 10.0.0.1", "203.0.113.2, 10.0.0.2"} {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
-		req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+		req.RemoteAddr = "198.51.100.5:40000"
+		req.Header.Set("X-Forwarded-For", spoofed)
 		h(w, req)
 		if w.Code != http.StatusOK {
-			t.Fatalf("req %d status = %d, want 200", i, w.Code)
+			t.Fatalf("hops=0 req %d status = %d, want 200", i, w.Code)
 		}
 	}
 	w429 := httptest.NewRecorder()
 	req429 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
-	req429.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.1")
+	req429.RemoteAddr = "198.51.100.5:40001"
+	req429.Header.Set("X-Forwarded-For", "203.0.113.3, 10.0.0.3")
 	h(w429, req429)
 	if w429.Code != http.StatusTooManyRequests || w429.Header().Get("Retry-After") == "" {
-		t.Errorf("rate limited response = %d Retry-After=%q, want 429", w429.Code, w429.Header().Get("Retry-After"))
+		t.Errorf("hops=0 rate limited response = %d Retry-After=%q, want 429", w429.Code, w429.Header().Get("Retry-After"))
+	}
+
+	// With TRUSTED_PROXY_HOPS=1, rotating leftmost XFF cannot bypass the rate limit.
+	setTrustedProxyHops(1)
+	defer setTrustedProxyHops(0)
+	lim1 := newIPRateLimiter(1, 2, 16)
+	lim1.now = func() time.Time { return now }
+	h1 := lim1.wrapFunc("test", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	for i, xff := range []string{"203.0.113.1, 198.51.100.9", "203.0.113.2, 198.51.100.9"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+		req.Header.Set("X-Forwarded-For", xff)
+		h1(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("hops=1 req %d status = %d, want 200", i, w.Code)
+		}
+	}
+	w1_429 := httptest.NewRecorder()
+	req1_429 := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+	req1_429.Header.Set("X-Forwarded-For", "203.0.113.3, 198.51.100.9")
+	h1(w1_429, req1_429)
+	if w1_429.Code != http.StatusTooManyRequests || w1_429.Header().Get("Retry-After") == "" {
+		t.Errorf("hops=1 rate limited response = %d Retry-After=%q, want 429", w1_429.Code, w1_429.Header().Get("Retry-After"))
+	}
+}
+
+func TestClientIP(t *testing.T) {
+	tests := []struct {
+		name       string
+		hops       int
+		remoteAddr string
+		xffHeaders []string
+		want       string
+	}{
+		{
+			name:       "hops_0_ignores_xff_and_uses_remote_addr",
+			hops:       0,
+			remoteAddr: "192.0.2.10:54321",
+			xffHeaders: []string{"198.51.100.7, 35.191.0.1"},
+			want:       "192.0.2.10",
+		},
+		{
+			name:       "hops_0_ipv6_remote_addr",
+			hops:       0,
+			remoteAddr: "[2001:db8::01]:8080",
+			xffHeaders: []string{"198.51.100.7"},
+			want:       "2001:db8::1",
+		},
+		{
+			name:       "hops_0_bare_remote_addr",
+			hops:       0,
+			remoteAddr: "127.0.0.1",
+			want:       "127.0.0.1",
+		},
+		{
+			name:       "hops_1_selects_rightmost_ignoring_spoofed_left",
+			hops:       1,
+			remoteAddr: "127.0.0.1:1234",
+			xffHeaders: []string{"203.0.113.99, 198.51.100.7"},
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "hops_1_multiple_xff_headers",
+			hops:       1,
+			remoteAddr: "127.0.0.1:1234",
+			xffHeaders: []string{"203.0.113.1, 203.0.113.2", "198.51.100.7"},
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "hops_1_rejects_non_ip_and_falls_back_to_remote_addr",
+			hops:       1,
+			remoteAddr: "192.0.2.55:9999",
+			xffHeaders: []string{"203.0.113.1, not-an-ip"},
+			want:       "192.0.2.55",
+		},
+		{
+			name:       "hops_1_rejects_ip_with_port_in_xff",
+			hops:       1,
+			remoteAddr: "192.0.2.55:9999",
+			xffHeaders: []string{"198.51.100.7:8080"},
+			want:       "192.0.2.55",
+		},
+		{
+			name:       "hops_1_rejects_trailing_comma_empty_rightmost",
+			hops:       1,
+			remoteAddr: "192.0.2.55:9999",
+			xffHeaders: []string{"198.51.100.7, "},
+			want:       "192.0.2.55",
+		},
+		{
+			name:       "hops_1_missing_xff_falls_back_to_remote_addr",
+			hops:       1,
+			remoteAddr: "192.0.2.55:9999",
+			want:       "192.0.2.55",
+		},
+		{
+			name:       "hops_2_selects_second_from_right_ignoring_spoofed_left",
+			hops:       2,
+			remoteAddr: "127.0.0.1:1234",
+			xffHeaders: []string{"203.0.113.99, 198.51.100.7, 35.191.0.1"},
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "hops_2_across_multiple_xff_headers",
+			hops:       2,
+			remoteAddr: "127.0.0.1:1234",
+			xffHeaders: []string{"203.0.113.99, 198.51.100.7", "35.191.0.1"},
+			want:       "198.51.100.7",
+		},
+		{
+			name:       "hops_2_fewer_entries_than_hops_falls_back",
+			hops:       2,
+			remoteAddr: "192.0.2.55:9999",
+			xffHeaders: []string{"198.51.100.7"},
+			want:       "192.0.2.55",
+		},
+		{
+			name:       "hops_2_non_ip_at_target_index_falls_back",
+			hops:       2,
+			remoteAddr: "192.0.2.55:9999",
+			xffHeaders: []string{"203.0.113.1, bogus-host, 35.191.0.1"},
+			want:       "192.0.2.55",
+		},
+		{
+			name:       "hops_1_ipv6_in_xff",
+			hops:       1,
+			remoteAddr: "127.0.0.1:1234",
+			xffHeaders: []string{"203.0.113.1, 2001:db8:0:0::42"},
+			want:       "2001:db8::42",
+		},
+		{
+			name:       "invalid_xff_and_invalid_remote_addr_returns_unknown",
+			hops:       1,
+			remoteAddr: "not-a-valid-ip:1234",
+			xffHeaders: []string{"inert-ip-marker"},
+			want:       "unknown",
+		},
+		{
+			name:       "empty_xff_and_empty_remote_addr_returns_unknown",
+			hops:       0,
+			remoteAddr: "",
+			want:       "unknown",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			for _, h := range tc.xffHeaders {
+				req.Header.Add("X-Forwarded-For", h)
+			}
+			if got := clientIPWithHops(req, tc.hops); got != tc.want {
+				t.Errorf("clientIPWithHops(hops=%d) = %q, want %q", tc.hops, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_TrustedProxyHops(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		val     string
+		want    int
+		wantErr bool
+	}{
+		{name: "default_unset", val: "", want: 0},
+		{name: "zero", val: "0", want: 0},
+		{name: "one", val: "1", want: 1},
+		{name: "two_with_spaces", val: " 2 ", want: 2},
+		{name: "negative_rejected", val: "-1", wantErr: true},
+		{name: "non_integer_rejected", val: "abc", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TRUSTED_PROXY_HOPS", tc.val)
+			cfg, err := loadConfig()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("loadConfig() with TRUSTED_PROXY_HOPS=%q succeeded (%d), want error", tc.val, cfg.trustedProxyHops)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadConfig() error = %v", err)
+			}
+			if cfg.trustedProxyHops != tc.want {
+				t.Errorf("trustedProxyHops = %d, want %d", cfg.trustedProxyHops, tc.want)
+			}
+		})
 	}
 }
 
@@ -614,23 +807,62 @@ func TestRequestLogger_TraceAndIP(t *testing.T) {
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
 	defer slog.SetDefault(prev)
+	defer setTrustedProxyHops(0)
 
-	req := httptest.NewRequest(http.MethodGet, "/ws/live", nil)
-	req.Header.Set("X-Forwarded-For", "198.51.100.7, 35.191.0.1")
-	req.Header.Set("X-Cloud-Trace-Context", "105445aa7843bc8bf206b12000100000/1;o=1")
-	requestLogger(req).Warn("test event", "event", "origin_rejected")
+	t.Run("default_hops_0_ignores_xff", func(t *testing.T) {
+		buf.Reset()
+		setTrustedProxyHops(0)
+		req := httptest.NewRequest(http.MethodGet, "/ws/live", nil)
+		req.RemoteAddr = "192.0.2.1:1234"
+		req.Header.Set("X-Forwarded-For", "198.51.100.7, 35.191.0.1")
+		req.Header.Set("X-Cloud-Trace-Context", "105445aa7843bc8bf206b12000100000/1;o=1")
+		requestLogger(req).Warn("test event", "event", "origin_rejected")
 
-	var entry map[string]any
-	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
-		t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
-	}
-	if entry["remoteIP"] != "198.51.100.7" {
-		t.Errorf("remoteIP = %v, want 198.51.100.7", entry["remoteIP"])
-	}
-	wantTrace := "projects/demo-proj/traces/105445aa7843bc8bf206b12000100000"
-	if entry["logging.googleapis.com/trace"] != wantTrace {
-		t.Errorf("trace = %v, want %q", entry["logging.googleapis.com/trace"], wantTrace)
-	}
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		if entry["remoteIP"] != "192.0.2.1" {
+			t.Errorf("remoteIP = %v, want 192.0.2.1", entry["remoteIP"])
+		}
+		wantTrace := "projects/demo-proj/traces/105445aa7843bc8bf206b12000100000"
+		if entry["logging.googleapis.com/trace"] != wantTrace {
+			t.Errorf("trace = %v, want %q", entry["logging.googleapis.com/trace"], wantTrace)
+		}
+	})
+
+	t.Run("hops_1_uses_rightmost_xff", func(t *testing.T) {
+		buf.Reset()
+		setTrustedProxyHops(1)
+		req := httptest.NewRequest(http.MethodGet, "/ws/live", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.99, 198.51.100.7")
+		req.Header.Set("X-Cloud-Trace-Context", "105445aa7843bc8bf206b12000100000/1;o=1")
+		requestLogger(req).Warn("test event", "event", "origin_rejected")
+
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		if entry["remoteIP"] != "198.51.100.7" {
+			t.Errorf("remoteIP = %v, want 198.51.100.7", entry["remoteIP"])
+		}
+	})
+
+	t.Run("hops_2_uses_second_from_right_xff", func(t *testing.T) {
+		buf.Reset()
+		setTrustedProxyHops(2)
+		req := httptest.NewRequest(http.MethodGet, "/ws/live", nil)
+		req.Header.Set("X-Forwarded-For", "203.0.113.99, 198.51.100.7, 35.191.0.1")
+		requestLogger(req).Warn("test event", "event", "origin_rejected")
+
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		if entry["remoteIP"] != "198.51.100.7" {
+			t.Errorf("remoteIP = %v, want 198.51.100.7", entry["remoteIP"])
+		}
+	})
 }
 
 func TestRequestLogger_TraceValidation(t *testing.T) {
@@ -736,71 +968,6 @@ func TestRequestLogger_TraceValidation(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestClientIP(t *testing.T) {
-	cases := []struct {
-		name       string
-		xff        string
-		remoteAddr string
-		want       string
-	}{
-		{
-			name:       "valid_ipv4_xff",
-			xff:        "198.51.100.7, 35.191.0.1",
-			remoteAddr: "127.0.0.1:54321",
-			want:       "198.51.100.7",
-		},
-		{
-			name:       "valid_ipv6_xff_normalized",
-			xff:        "2001:0db8::0001, 35.191.0.1",
-			remoteAddr: "127.0.0.1:54321",
-			want:       "2001:db8::1",
-		},
-		{
-			name:       "non_ip_xff_falls_back_to_remote_addr",
-			xff:        "inert-ip-marker, 198.51.100.1",
-			remoteAddr: "127.0.0.1:54321",
-			want:       "127.0.0.1",
-		},
-		{
-			name:       "non_ip_xff_falls_back_to_ipv6_remote_addr",
-			xff:        "not-an-ip",
-			remoteAddr: "[2001:0db8::0002]:443",
-			want:       "2001:db8::2",
-		},
-		{
-			name:       "bare_remote_addr_without_port",
-			xff:        "",
-			remoteAddr: "192.0.2.9",
-			want:       "192.0.2.9",
-		},
-		{
-			name:       "invalid_xff_and_invalid_remote_addr_returns_unknown",
-			xff:        "inert-ip-marker",
-			remoteAddr: "not-a-valid-ip:1234",
-			want:       "unknown",
-		},
-		{
-			name:       "empty_xff_and_empty_remote_addr_returns_unknown",
-			xff:        "",
-			remoteAddr: "",
-			want:       "unknown",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/telemetry", nil)
-			if tc.xff != "" {
-				req.Header.Set("X-Forwarded-For", tc.xff)
-			}
-			req.RemoteAddr = tc.remoteAddr
-			if got := clientIP(req); got != tc.want {
-				t.Errorf("clientIP() = %q, want %q", got, tc.want)
-			}
-		})
 	}
 }
 

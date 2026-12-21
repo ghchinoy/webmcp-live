@@ -80,6 +80,7 @@ Cloud Run: webmcp-live-byok (1 vCPU, 512 MiB, min=0, max=3, concurrency=40, time
 - `GEMINI_IMAGE_MODEL` (`gemini-nano-banana-2.1`), `GEMINI_IMAGE_MODEL_HIGH` (`gemini-nano-banana-3`)
 - `WEBMCP_OT_TOKEN`: Comma- or space-separated WebMCP Origin Trial tokens (emitted as individual `Origin-Trial` headers).
 - `ALLOWED_ORIGINS`: Optional comma-separated `scheme://host[:port]` allowlist.
+- `TRUSTED_PROXY_HOPS`: Non-negative integer count of trusted reverse proxies appending to `X-Forwarded-For` (`0` by default for local/direct runs, `1` for direct Cloud Run behind Google Frontend, `2` behind an external Cloud Load Balancer).
 - `ENABLE_TOOL_TELEMETRY`: `true` (default) or `false`; controls the privacy-safe `POST /api/telemetry` beacon for non-Live (`app` / `other_agent`) tool invocations.
 - `LOG_LEVEL`: `info` (default) or `debug` (adds per-turn audio telemetry).
 
@@ -90,7 +91,7 @@ Cloud Run: webmcp-live-byok (1 vCPU, 512 MiB, min=0, max=3, concurrency=40, time
 ## 3. Observability: Cloud Logging & Cloud Trace
 
 On Cloud Run (`K_SERVICE != ""`), [`newLogger()`](../main.go) outputs Cloud Logging JSON (`severity`, `message`) to `stdout`. [`requestLogger()`](../security.go) attaches:
-- `remoteIP` (first entry of `X-Forwarded-For`, fallback `RemoteAddr`)
+- `remoteIP` (`TRUSTED_PROXY_HOPS`-th entry from the right of `X-Forwarded-For` when `TRUSTED_PROXY_HOPS > 0`, fallback `RemoteAddr`)
 - `path`
 - `logging.googleapis.com/trace` (`projects/<CLOUD_TRACE_PROJECT>/traces/<TRACE_ID>`, parsed from `X-Cloud-Trace-Context` so Cloud Logging automatically promotes it to top-level `trace:` and links it to Google Frontend's `httpRequest` logs)
 
