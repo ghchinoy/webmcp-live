@@ -26,7 +26,6 @@ import {
   type FfmpegJob,
   FILTERS,
   filterJob,
-  num,
   oneOf,
   resizeJob,
   rotateFlipJob,
@@ -156,14 +155,8 @@ function referenceAssets(
   ctx: ToolContext,
   args: Record<string, unknown>,
   max: number,
-  allowSingleAssetId = false,
 ): Asset[] {
-  const raw =
-    args.reference_asset_ids !== undefined
-      ? args.reference_asset_ids
-      : allowSingleAssetId && args.asset_id !== undefined
-        ? [args.asset_id]
-        : undefined;
+  const raw = args.reference_asset_ids;
   if (raw === undefined || raw === null) return [];
   const list = Array.isArray(raw) ? raw : [raw];
   if (list.length === 0) return [];
@@ -589,7 +582,7 @@ export const TOOLS: ToolDef[] = [
     untrusted: true,
     async execute(args, ctx) {
       const prompt = text(args.prompt, 'prompt', 4000);
-      const refs = referenceAssets(ctx, args, 4, true);
+      const refs = referenceAssets(ctx, args, 4);
       const { quality, aspect } = qualityAndAspect(args, '1:1');
       const body: Record<string, unknown> = {
         prompt,
@@ -645,7 +638,7 @@ export const TOOLS: ToolDef[] = [
     untrusted: true,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
-      const refs = referenceAssets(ctx, args, 3, false);
+      const refs = referenceAssets(ctx, args, 3);
       const instruction = text(args.instruction, 'instruction', 4000);
       const { quality, aspect } = qualityAndAspect(args);
       const body: Record<string, unknown> = {
@@ -937,6 +930,12 @@ export const TOOLS: ToolDef[] = [
           maximum: 64,
           description: 'White spacing between images in pixels.',
         },
+        cell_size: {
+          type: 'integer',
+          minimum: 128,
+          maximum: 1536,
+          description: 'Size of each tile in pixels (default 768).',
+        },
       },
       ['asset_ids'],
     ),
@@ -978,6 +977,13 @@ export const TOOLS: ToolDef[] = [
           maximum: 1280,
           description: 'Output width in pixels; frames are scaled to fit.',
         },
+        height: {
+          type: 'integer',
+          minimum: 128,
+          maximum: 1280,
+          description:
+            'Output height in pixels (defaults to width); frames are scaled to fit.',
+        },
       },
       ['asset_ids'],
     ),
@@ -987,14 +993,7 @@ export const TOOLS: ToolDef[] = [
         inputs.map((a) => a.mimeType),
         args,
       );
-      const width = Math.max(
-        2,
-        Math.round(num(args.width, 'width', 128, 1280, 512) / 2) * 2,
-      );
-      return runFfmpeg(ctx, 'make_animation', inputs, job, {
-        width,
-        height: width,
-      });
+      return runFfmpeg(ctx, 'make_animation', inputs, job, job.size);
     },
   },
   {
