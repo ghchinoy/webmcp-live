@@ -30,7 +30,12 @@ import {
   resizeJob,
   rotateFlipJob,
 } from './image-ops';
-import { base64ToBlob, blobToDataURL, imageSize } from './media';
+import {
+  base64ToBlob,
+  blobToDataURL,
+  decodeImageSizes,
+  imageSize,
+} from './media';
 
 /** What a tool returns: small JSON for the model, plus the result asset. */
 export interface ToolOutput {
@@ -484,20 +489,17 @@ export const TOOLS: ToolDef[] = [
         if (!valid.length) {
           throw new ToolError('No PNG, JPEG or WebP image was selected.');
         }
-        const added: Asset[] = [];
-        for (const file of valid) {
-          const dims = await imageSize(file);
-          added.push(
-            await ctx.board.add({
-              mimeType: file.type,
-              blob: file,
-              ...dims,
-              source: 'upload',
-              parents: [],
-              name: file.name ? file.name.slice(0, 60) : undefined,
-            }),
-          );
-        }
+        const dims = await decodeImageSizes(valid);
+        const added = await ctx.board.addMany(
+          valid.map((file, i) => ({
+            mimeType: file.type,
+            blob: file,
+            ...dims[i],
+            source: 'upload',
+            parents: [],
+            name: file.name ? file.name.slice(0, 60) : undefined,
+          })),
+        );
         const last = added.at(-1)!;
         return created(last, {
           uploaded: added.map((a) => a.id),
