@@ -75,4 +75,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
-        run: shellcheck scripts/setup.sh scripts/deploy.sh
+        run: shellcheck scripts/setup.sh scripts/deploy.sh scripts/observability.sh

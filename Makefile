@@ -14,7 +14,7 @@
 
 # WebMCP x Gemini Live Studio. See README.md.
 
-.PHONY: help build run dev run-backend run-frontend test test-go test-frontend lint clean setup setup-dry-run deploy deploy-dry-run diagrams
+.PHONY: help build run dev run-backend run-frontend test test-go test-frontend lint clean setup setup-dry-run deploy deploy-dry-run observability diagrams
 
 help:
 	@echo "make build          - frontend (npm ci first) + Go server"
@@ -27,6 +27,7 @@ help:
 	@echo "make diagrams       - render docs/*.dot to light/dark WebP via ../graphviz-style"
 	@echo "make setup          - one-time GCP APIs + least-privilege service account (see ./scripts/setup.sh --help)"
 	@echo "make deploy         - Cloud Run deploy (see ./scripts/deploy.sh --help; loads .deploy.env if present)"
+	@echo "make observability  - provision Cloud Logging metrics + Cloud Monitoring dashboard (./scripts/observability.sh)"
 
 frontend/node_modules:
 	cd frontend && npm ci
@@ -61,7 +62,7 @@ lint: frontend/node_modules
 	@test -z "$$(gofmt -s -l .)" || { gofmt -s -l .; exit 1; }
 	go vet .
 	@if command -v golangci-lint >/dev/null; then golangci-lint run .; else echo "golangci-lint not installed; skipping"; fi
-	@if command -v shellcheck >/dev/null; then shellcheck scripts/setup.sh scripts/deploy.sh; else echo "shellcheck not installed; skipping"; fi
+	@if command -v shellcheck >/dev/null; then shellcheck scripts/setup.sh scripts/deploy.sh scripts/observability.sh; else echo "shellcheck not installed; skipping"; fi
 	cd frontend && npm run lint
 
 setup:
@@ -75,6 +76,9 @@ deploy:
 
 deploy-dry-run:
 	./scripts/deploy.sh --dry-run $(ARGS)
+
+observability:
+	./scripts/observability.sh $(ARGS)
 
 diagrams:
 	@for f in $(abspath $(wildcard docs/*.dot)); do \

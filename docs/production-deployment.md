@@ -132,6 +132,20 @@ gcloud logging read \
   --project="<PROJECT_ID>" --limit=50 --format='table(timestamp,httpRequest.status,httpRequest.responseSize,httpRequest.remoteIp)'
 ```
 
+### Cloud Monitoring Dashboard & Log-Based Metrics (`scripts/observability.sh`)
+
+To visualize traffic, latency, egress, WebMCP tool calls (`app` vs `other_agent`), voice sessions, image generations, and guardrail rejections in one Cloud Console dashboard, run the idempotent observability bootstrap script (loads `.deploy.env` automatically):
+
+```bash
+./scripts/observability.sh --dry-run
+./scripts/observability.sh
+```
+
+This creates (or updates in place):
+
+- **4 low-cardinality log-based counter metrics** (`webmcp_live_page_tool_invocations`, `webmcp_live_voice_sessions`, `webmcp_live_image_generations`, `webmcp_live_security_events`)
+- **A 3-row Cloud Monitoring dashboard** (`WebMCP × Gemini Live (<service>)`) combining built-in Cloud Run charts (request rate by status, p50/p95 latency, instance count, 5m egress bytes), the 4 WebMCP/Gemini charts, and 3 embedded Cloud Logging Logs Panels (`session_ended`, `page_tool_invoked`, `severity>=WARNING`), printing the direct Cloud Console URL on completion.
+
 ---
 
 ## 4. Alerts & Billing Guardrails (`$0` Setup — Do Before Public Launch)
