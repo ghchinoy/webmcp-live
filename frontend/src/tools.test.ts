@@ -561,4 +561,35 @@ describe('WebMCP tool schema hygiene', () => {
       {}) as Record<string, Record<string, unknown>>;
     expect(genProps.asset_id).toBeUndefined();
   });
+
+  it('requires every consequential tool description to instruct user confirmation', () => {
+    const consequential = TOOLS.filter((t) => t.consequential);
+    expect(consequential.map((t) => t.name)).toEqual([
+      'delete_asset',
+      'clear_board',
+    ]);
+    for (const t of consequential) {
+      expect(
+        t.description,
+        `${t.name} missing user confirmation guidance`,
+      ).toMatch(/confirm with the user/i);
+    }
+  });
+
+  it('marks every prompt- or name-returning tool with untrusted: true', () => {
+    const expectedUntrusted = [
+      'list_assets',
+      'describe_board',
+      'select_asset',
+      'upload_image',
+      'generate_image',
+      'edit_image',
+      'add_text',
+    ];
+    for (const name of expectedUntrusted) {
+      expect(tool(name).untrusted, `${name} missing untrusted: true`).toBe(
+        true,
+      );
+    }
+  });
 });

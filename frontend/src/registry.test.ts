@@ -203,12 +203,14 @@ describe('ToolHost', () => {
     const { annotationsFor } = await import('./registry');
     const { TOOLS } = await import('./tools');
     const a = (n: string) => annotationsFor(TOOLS.find((t) => t.name === n)!);
+    expect(a('delete_asset')).toEqual({ consequentialHint: true });
     expect(a('clear_board')).toEqual({ consequentialHint: true });
     expect(a('list_assets')).toEqual({
       readOnlyHint: true,
       untrustedContentHint: true,
     });
     expect(a('generate_image')).toEqual({ untrustedContentHint: true });
+    expect(a('add_text')).toEqual({ untrustedContentHint: true });
     expect(a('crop_image')).toBeUndefined();
   });
 
