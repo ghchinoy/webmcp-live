@@ -68,6 +68,7 @@ type liveBridge struct {
 	sessions        *sessionLimiter
 	authMode        string
 	allowClientKey  bool
+	serverAPIKey    string
 	backend         string
 	model           string
 	location        string
@@ -265,7 +266,7 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	upstream, err := connector.Connect(ctx, b.model, b.location, cfg)
 	if err != nil {
-		reqLog.Error("connecting to Gemini Live", "event", "live_connect_failed", "backend", backend, "model", b.model, "clientKeyProvided", clientKey != "", "err", redactSecret(err.Error(), clientKey))
+		reqLog.Error("connecting to Gemini Live", "event", "live_connect_failed", "backend", backend, "model", b.model, "clientKeyProvided", clientKey != "", "err", redactSecret(err.Error(), clientKey, b.serverAPIKey))
 		_ = ws.WriteClose(websocket.CloseInternalServerErr, "Failed to connect")
 		return
 	}

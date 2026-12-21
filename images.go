@@ -68,6 +68,7 @@ type imageService struct {
 	clients        *livebridge.ClientPool
 	authMode       string
 	allowClientKey bool
+	serverAPIKey   string
 	location       string
 	model          string         // quality "fast" (default)
 	highModel      string         // quality "high"; empty: fall back to model
@@ -229,9 +230,9 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 		blob, err = gen(ctx, model, parts, req.AspectRatio)
 	}
 	if err != nil {
-		safeErr := redactSecret(err.Error(), clientKey)
+		safeErr := redactSecret(err.Error(), clientKey, s.serverAPIKey)
 		reqLog.Warn("image call failed", "event", "image_call_failed", "model", model, "clientKeyProvided", clientKey != "", "err", safeErr)
-		http.Error(w, "image generation failed: "+safeErr, http.StatusBadGateway)
+		http.Error(w, "image generation failed", http.StatusBadGateway)
 		return
 	}
 	millis := time.Since(start).Milliseconds()
@@ -272,11 +273,14 @@ func (s *imageService) callModelWithPool(ctx context.Context, pool *livebridge.C
 	return nil, fmt.Errorf("model returned no image (text: %q)", truncate(resp.Text(), 200))
 }
 
-func redactSecret(msg, secret string) string {
-	if secret == "" {
-		return msg
+func redactSecret(msg string, secrets ...string) string {
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, secret, "[REDACTED]")
 	}
-	return strings.ReplaceAll(msg, secret, "[REDACTED]")
+	return msg
 }
 
 // firstInlineImage returns the first non-thought, non-empty inline image blob.
