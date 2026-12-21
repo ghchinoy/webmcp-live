@@ -26,7 +26,7 @@ import {
   type ToolManagerLike,
 } from './registry';
 import { context, FakeModelContext, freshBoard } from './test-utils';
-import type { ToolDef } from './tools';
+import { TOOLS, type ToolDef } from './tools';
 
 const echo: ToolDef = {
   name: 'list_assets',
@@ -507,10 +507,23 @@ describe('ToolHost', () => {
       lifecycle.push(`cancel:${e.toolName}:${e.caller}`);
     });
 
-    await host.register([echo]);
+    const echoWithOutput: ToolDef = {
+      ...echo,
+      outputSchema: {
+        type: 'object',
+        properties: {
+          echo: { type: 'object', description: 'Echoed input arguments.' },
+        },
+        required: ['echo'],
+      },
+    };
+    await host.register([echoWithOutput]);
     const desc = registered.get('list_assets')?.desc;
     expect(desc?.name).toBe('list_assets');
     expect(desc?.naturalLanguageProperties.description).toBe('echo');
+    expect(desc?.naturalLanguageProperties.outputSchema).toEqual(
+      echoWithOutput.outputSchema,
+    );
 
     const tools = await host.list();
     expect(tools.map((t) => t.name)).toEqual(['list_assets']);
@@ -530,6 +543,75 @@ describe('ToolHost', () => {
     expect(lifecycle).toContain('activated:list_assets:external');
     expect(host.externalCalls).toBe(1);
 
+    host.unregisterAll();
+    board.close();
+  });
+
+  for (const flavor of ['spec', 'chrome154'] as const) {
+    it(`registers outputSchema for all 17 tools and passes isOurs() ownership checks (${flavor})`, async () => {
+      const board = await freshBoard();
+      const mc = new FakeModelContext(flavor);
+      const host = new ToolHost(
+        (signal) => context(board, undefined, signal),
+        mc,
+      );
+
+      await host.register(TOOLS);
+      expect(host.diagnostics.conflicts).toEqual([]);
+
+      const listed = await host.list();
+      expect(listed).toHaveLength(TOOLS.length);
+      expect(host.diagnostics.dropped).toEqual([]);
+
+      const nativeTools = await mc.getTools();
+      expect(nativeTools).toHaveLength(TOOLS.length);
+      if (flavor === 'spec') {
+        for (const def of TOOLS) {
+          const native = nativeTools.find((t) => t.name === def.name);
+          expect(native, `${def.name} registered`).toBeDefined();
+          expect(native?.outputSchema).toEqual(def.outputSchema);
+          expect(native?.outputSchema).toMatchObject({ type: 'object' });
+        }
+      } else {
+        // Older browsers (Chrome 154–158) do not expose Tool.outputSchema;
+        // isOurs() skips the check when outputSchema is undefined.
+        expect(nativeTools.every((t) => t.outputSchema === undefined)).toBe(
+          true,
+        );
+      }
+
+      host.unregisterAll();
+      board.close();
+    });
+  }
+
+  it('drops a tool when the browser exposes a mismatched outputSchema', async () => {
+    const board = await freshBoard();
+    const mc = new FakeModelContext('spec');
+    const host = new ToolHost(
+      (signal) => context(board, undefined, signal),
+      mc,
+    );
+    await host.register([TOOLS[0]]);
+
+    const origGetTools = mc.getTools.bind(mc);
+    mc.getTools = async () =>
+      (await origGetTools()).map((t) => ({
+        name: t.name,
+        title: t.title,
+        description: t.description,
+        inputSchema: t.inputSchema,
+        outputSchema: {
+          type: 'object',
+          properties: { tampered: { type: 'boolean' } },
+        },
+        source: t.source,
+      }));
+
+    expect(await host.list()).toEqual([]);
+    expect(host.diagnostics.dropped).toEqual([
+      `${TOOLS[0].name}: not registered by this app (description or schema differs)`,
+    ]);
     host.unregisterAll();
     board.close();
   });

@@ -849,4 +849,233 @@ describe('WebMCP tool schema hygiene', () => {
       );
     }
   });
+
+  it('gives every tool a bounded, agent-agnostic object outputSchema with described properties and valid required keys', () => {
+    interface SchemaNode {
+      type?: string | string[];
+      description?: unknown;
+      properties?: Record<string, SchemaNode>;
+      required?: unknown;
+      items?: SchemaNode;
+    }
+
+    const checkObjectSchema = (node: SchemaNode, path: string) => {
+      const props = node.properties ?? {};
+      expect(
+        Object.keys(props).length,
+        `${path} has no properties`,
+      ).toBeGreaterThan(0);
+      if (node.required !== undefined) {
+        expect(Array.isArray(node.required), `${path}.required is array`).toBe(
+          true,
+        );
+        const req = node.required as string[];
+        expect(new Set(req).size, `${path}.required has duplicates`).toBe(
+          req.length,
+        );
+        for (const key of req) {
+          expect(
+            Object.prototype.hasOwnProperty.call(props, key),
+            `${path}.required references undeclared key "${key}"`,
+          ).toBe(true);
+        }
+      }
+      for (const [propName, prop] of Object.entries(props)) {
+        const propPath = `${path}.${propName}`;
+        expect(
+          typeof prop.description === 'string' &&
+            prop.description.trim().length > 0,
+          `${propPath} missing description`,
+        ).toBe(true);
+        expect(
+          String(prop.description),
+          `${propPath} leaks model name`,
+        ).not.toMatch(/nano banana/i);
+        if (prop.properties) {
+          checkObjectSchema(prop, propPath);
+        }
+        if (prop.items?.properties) {
+          checkObjectSchema(prop.items, `${propPath}[]`);
+        }
+      }
+    };
+
+    expect(TOOLS).toHaveLength(17);
+    for (const t of TOOLS) {
+      expect(t.outputSchema, `${t.name} missing outputSchema`).toBeDefined();
+      const schema = t.outputSchema as SchemaNode;
+      expect(schema.type, `${t.name} outputSchema.type`).toBe('object');
+      const byteLength = new TextEncoder().encode(
+        JSON.stringify(schema),
+      ).length;
+      expect(
+        byteLength,
+        `${t.name} outputSchema byte length (${byteLength})`,
+      ).toBeLessThanOrEqual(4096);
+      checkObjectSchema(schema, `${t.name}.outputSchema`);
+    }
+  });
+
+  it('matches runtime return keys and types against each tool outputSchema', async () => {
+    interface SchemaNode {
+      type?: string | string[];
+      enum?: unknown[];
+      properties?: Record<string, SchemaNode>;
+      required?: string[];
+      items?: SchemaNode;
+    }
+
+    const matchesType = (
+      value: unknown,
+      expected: string | string[] | undefined,
+    ): boolean => {
+      if (!expected) return true;
+      const types = Array.isArray(expected) ? expected : [expected];
+      return types.some((t) => {
+        if (t === 'null') return value === null;
+        if (t === 'array') return Array.isArray(value);
+        if (t === 'integer')
+          return typeof value === 'number' && Number.isInteger(value);
+        if (t === 'object')
+          return (
+            typeof value === 'object' && value !== null && !Array.isArray(value)
+          );
+        return typeof value === t;
+      });
+    };
+
+    const assertMatchesSchema = (
+      schema: SchemaNode,
+      value: unknown,
+      path: string,
+    ) => {
+      expect(
+        matchesType(value, schema.type),
+        `${path} type mismatch: got ${JSON.stringify(value)}`,
+      ).toBe(true);
+      if (schema.enum) {
+        expect(
+          schema.enum,
+          `${path} value ${JSON.stringify(value)} not in enum`,
+        ).toContain(value);
+      }
+      if (
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        schema.properties
+      ) {
+        const record = value as Record<string, unknown>;
+        for (const key of Object.keys(record)) {
+          expect(
+            Object.prototype.hasOwnProperty.call(schema.properties, key),
+            `${path} returned undeclared key "${key}"`,
+          ).toBe(true);
+          assertMatchesSchema(
+            schema.properties[key],
+            record[key],
+            `${path}.${key}`,
+          );
+        }
+        for (const reqKey of schema.required ?? []) {
+          expect(
+            Object.prototype.hasOwnProperty.call(record, reqKey),
+            `${path} missing required key "${reqKey}"`,
+          ).toBe(true);
+        }
+      }
+      if (Array.isArray(value) && schema.items) {
+        value.forEach((item, i) =>
+          assertMatchesSchema(schema.items!, item, `${path}[${i}]`),
+        );
+      }
+    };
+
+    board = await freshBoard();
+    const png = await testPng(32, 32);
+    const b64 = btoa(
+      String.fromCharCode(...new Uint8Array(await png.arrayBuffer())),
+    );
+    const fakeFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          mime_type: 'image/png',
+          data: b64,
+          model: 'test-model',
+          millis: 12,
+        }),
+      )) as unknown as typeof fetch;
+
+    const tested = new Set<string>();
+    const runAndCheck = async (
+      name: string,
+      args: Record<string, unknown>,
+      overrideCtx?: Partial<ReturnType<typeof context>>,
+    ) => {
+      const t = tool(name);
+      const out = await t.execute(args, {
+        ...context(board, fakeFetch),
+        ...overrideCtx,
+      });
+      assertMatchesSchema(
+        t.outputSchema as SchemaNode,
+        out.result,
+        `${name}.result`,
+      );
+      tested.add(name);
+      return out.result;
+    };
+
+    // Empty board state (nullable selected fields).
+    await runAndCheck('list_assets', {});
+    await runAndCheck('describe_board', {});
+
+    // Upload and populated board state.
+    const uploaded = await runAndCheck(
+      'upload_image',
+      {},
+      {
+        pickFiles: async () => [
+          new File([png], 'a.png', { type: 'image/png' }),
+          new File([await testPng(32, 32)], 'b.png', { type: 'image/png' }),
+        ],
+      },
+    );
+    const uploadedIds = uploaded.uploaded as string[];
+    await runAndCheck('list_assets', {});
+    await runAndCheck('describe_board', {});
+    await runAndCheck('select_asset', { asset_id: uploadedIds[0] });
+
+    // AI generation and edit.
+    await runAndCheck('generate_image', { prompt: 'a sunset' });
+    await runAndCheck('edit_image', { instruction: 'add clouds' });
+
+    // Local canvas and FFmpeg transforms.
+    await runAndCheck('add_text', { text: 'Hello' });
+    await runAndCheck('crop_image', { left: 0, right: 0.5 });
+    await runAndCheck('resize_image', { width: 32 });
+    await runAndCheck('rotate_flip_image', { rotate: 90 });
+    await runAndCheck('adjust_image', { brightness: 0.1 });
+    await runAndCheck('filter_image', { filter: 'grayscale' });
+    await runAndCheck('combine_images', {
+      asset_ids: uploadedIds,
+      cell_size: 128,
+    });
+    await runAndCheck('make_animation', {
+      asset_ids: uploadedIds,
+      width: 128,
+      seconds_per_frame: 0.2,
+    });
+    await runAndCheck('convert_image', {
+      asset_id: uploadedIds[0],
+      format: 'jpeg',
+      quality: 80,
+    });
+
+    // Deletions.
+    await runAndCheck('delete_asset', { asset_id: uploadedIds[0] });
+    await runAndCheck('clear_board', {});
+
+    expect(tested.size).toBe(TOOLS.length);
+  });
 });
