@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-21
+
+### Added
+
+- **Cloud Observability Dashboard & Log-Based Metrics (`scripts/observability.sh`, `docs/observability.md`, `Makefile`):**
+  - Added idempotent `./scripts/observability.sh` (`make observability`) provisioning 4 low-cardinality Cloud Logging counter metrics (`webmcp_live_page_tool_invocations`, `webmcp_live_voice_sessions`, `webmcp_live_image_generations`, `webmcp_live_security_events`) and a 3-row Cloud Monitoring dashboard with an embedded Markdown **Dashboard Guide** card and 3 live Logs Panels.
+  - Authored `docs/observability.md` walking through every widget, caller-to-chart mappings (`Voice` vs `app` vs `other_agent`), and copy-paste session queries.
+- **Ephemeral Per-Tab Session Correlation (`frontend/src/key-store.ts`, `security.go`, `main.go`, `live.go`):**
+  - Generated an in-memory 8-hex per-tab `sid` (`TAB_SESSION_ID`, never persisted to cookies/storage, resets on reload) attached via `X-Session-Id` on `/api/images/*` and `sid` on `POST /api/telemetry` and `/ws/live` setup, validated strictly on the server via `normalizeSessionID()` and surfaced in **WebMCP diagnostics** (`Tab session`).
+- **Agent Acceptance Scenarios (`tests/agent-scenarios/`):**
+  - Added Gherkin (BDD) contract scenarios (`webmcp-studio.feature`: `@creative`, `@matrix` 16/17 tools, `@safety`) and candidate LTL / Bombadil temporal invariants (`README.md`) for external WebMCP browser agents such as Riptide.
+
+### Fixed
+
+- **Actionable Invalid/Revoked Gemini API Key Errors (`live.go`, `images.go`, `frontend/src/live-client.ts`, `frontend/src/app.ts`):**
+  - Classified safe upstream API-key rejection errors (`API key not valid`, `API_KEY_INVALID`, expired/leaked keys) to emit a structured JSON `{"type":"error","code":"invalid_api_key",...}` frame + `1008` close with clean handshake drain on `/ws/live` (instead of dropping as generic `Connection lost (1006)`) and `HTTP 401` on `/api/images/*` without leaking raw upstream errors or secrets.
+  - Auto-opened the **API key settings** panel with an inline notice and direct link to `https://aistudio.google.com/api-keys`, clearing the error banner automatically once a new key is saved.
+- **Test Stability (`frontend/src/views.test.ts`):**
+  - Replaced a flaky 30 ms `setTimeout` before `upload_image` registration with `vi.waitFor(...)`.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
@@ -30,5 +50,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - WCAG 2.2 `<board-thumbs>` semantic `<ul>` with 24×24 px sibling `<button>` delete controls and updated `/about` ("What is WebMCP?") explainer with canonical GitHub `FINDINGS.md` links.
   - One-time GCP bootstrap (`scripts/setup.sh`), Cloud Run deployment script (`scripts/deploy.sh`), deployment/production guides (`docs/deployment.md`, `docs/production-deployment.md`), and GitHub Actions CI.
 
-[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ghchinoy/webmcp-live/releases/tag/v0.1.0
