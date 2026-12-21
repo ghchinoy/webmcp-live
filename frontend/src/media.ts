@@ -40,6 +40,40 @@ export async function imageSize(
 }
 
 /**
+ * Decodes dimensions for multiple image blobs concurrently with a bounded
+ * worker limit, returning `{ width, height }` in the exact input order.
+ */
+export async function decodeImageSizes(
+  blobs: readonly Blob[],
+  concurrency = 4,
+): Promise<{ width: number; height: number }[]> {
+  if (!blobs.length) return [];
+  const limit = Math.min(
+    Math.max(1, Math.floor(concurrency) || 1),
+    blobs.length,
+  );
+  const results = new Array<{ width: number; height: number }>(blobs.length);
+  let nextIndex = 0;
+  let failed = false;
+
+  const worker = async (): Promise<void> => {
+    while (!failed) {
+      const index = nextIndex++;
+      if (index >= blobs.length) return;
+      try {
+        results[index] = await imageSize(blobs[index]);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
+
+/**
  * A JPEG of at most `maxSide` pixels, used to show the model a result (as a
  * single video frame) without sending megabytes over the socket. Returns
  * null for formats the browser cannot decode into a bitmap (e.g. MP4).

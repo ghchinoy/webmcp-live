@@ -16,6 +16,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Board } from './board';
+import { decodeImageSizes } from './media';
 import {
   context,
   freshBoard,
@@ -411,6 +412,112 @@ describe('tools (real ffmpeg.wasm)', () => {
     });
     expect(out.asset?.name).toBe('style-ref.png');
   });
+
+  it('batches multi-file upload_image into one transaction and change event while preserving order', async () => {
+    board = await freshBoard();
+    const files = [
+      new File([await testPng(32, 24)], 'first.png', { type: 'image/png' }),
+      new File(['not an image'], 'notes.txt', { type: 'text/plain' }),
+      new File([await testPng(48, 36)], 'second.png', { type: 'image/png' }),
+      new File([await testPng(64, 48)], 'third.png', { type: 'image/png' }),
+    ];
+
+    let readwriteTxCount = 0;
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (storeNames, mode, options) {
+      if (mode === 'readwrite') readwriteTxCount++;
+      return origTx.call(this, storeNames, mode, options);
+    };
+
+    let changeCount = 0;
+    board.addEventListener('change', () => changeCount++);
+
+    try {
+      const out = await tool('upload_image').execute(
+        {},
+        {
+          ...context(board),
+          pickFiles: async () => files,
+        },
+      );
+
+      expect(readwriteTxCount).toBe(1);
+      expect(changeCount).toBe(1);
+
+      const list = board.list();
+      expect(list.map((a) => [a.name, a.width, a.height])).toEqual([
+        ['first.png', 32, 24],
+        ['second.png', 48, 36],
+        ['third.png', 64, 48],
+      ]);
+      expect(board.selectedId).toBe(list[2].id);
+      expect(out.result).toMatchObject({
+        asset_id: list[2].id,
+        source: 'upload',
+        width: 64,
+        height: 48,
+        count: 3,
+        selected: true,
+        uploaded: list.map((a) => a.id),
+      });
+
+      // Verify persistence across reload.
+      const name = (board as unknown as { dbName: string }).dbName;
+      const { Board } = await import('./board');
+      const again = new Board(name);
+      await again.open();
+      expect(again.list().map((a) => a.id)).toEqual(list.map((a) => a.id));
+      expect(again.selectedId).toBe(list[2].id);
+      again.close();
+    } finally {
+      IDBDatabase.prototype.transaction = origTx;
+    }
+  });
+
+  it('leaves board unchanged and resets inFlightUpload when upload_image decode fails', async () => {
+    const existing = await seed(32, 24);
+    let changeCount = 0;
+    board.addEventListener('change', () => changeCount++);
+
+    const validFile = new File([await testPng(40, 30)], 'ok.png', {
+      type: 'image/png',
+    });
+    const corruptFile = new File(
+      [new Uint8Array([0, 1, 2, 3, 4])],
+      'corrupt.png',
+      { type: 'image/png' },
+    );
+
+    await expect(
+      tool('upload_image').execute(
+        {},
+        {
+          ...context(board),
+          pickFiles: async () => [validFile, corruptFile],
+        },
+      ),
+    ).rejects.toThrow();
+
+    expect(changeCount).toBe(0);
+    expect(board.list().map((a) => a.id)).toEqual([existing.id]);
+    expect(board.selectedId).toBe(existing.id);
+
+    // Subsequent upload_image must succeed (inFlightUpload was cleared).
+    const recovered = await tool('upload_image').execute(
+      {},
+      {
+        ...context(board),
+        pickFiles: async () => [validFile],
+      },
+    );
+    expect(recovered.result).toMatchObject({
+      count: 1,
+      width: 40,
+      height: 30,
+      selected: true,
+    });
+    expect(board.list()).toHaveLength(2);
+  });
 });
 
 describe('board', () => {
@@ -428,6 +535,156 @@ describe('board', () => {
     await again.delete(a.id);
     expect(again.list()).toHaveLength(0);
     board = again;
+  });
+
+  it('addMany preserves order, default naming, selection, persistence, and batches writes', async () => {
+    board = await freshBoard();
+    let readwriteTxCount = 0;
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (storeNames, mode, options) {
+      if (mode === 'readwrite') readwriteTxCount++;
+      return origTx.call(this, storeNames, mode, options);
+    };
+
+    let changeCount = 0;
+    board.addEventListener('change', () => changeCount++);
+
+    try {
+      const added = await board.addMany([
+        {
+          mimeType: 'image/png',
+          blob: await testPng(16, 16),
+          width: 16,
+          height: 16,
+          source: 'upload',
+          parents: [],
+        },
+        {
+          mimeType: 'image/png',
+          blob: await testPng(24, 24),
+          width: 24,
+          height: 24,
+          source: 'upload',
+          parents: [],
+          name: 'custom.png',
+        },
+        {
+          mimeType: 'image/png',
+          blob: await testPng(32, 32),
+          width: 32,
+          height: 32,
+          source: 'upload',
+          parents: [],
+        },
+      ]);
+
+      expect(readwriteTxCount).toBe(1);
+      expect(changeCount).toBe(1);
+      expect(added).toHaveLength(3);
+      expect(added.map((a) => a.name)).toEqual([
+        'upload 1',
+        'custom.png',
+        'upload 3',
+      ]);
+      expect(added[0].createdAt).toBeLessThan(added[1].createdAt);
+      expect(added[1].createdAt).toBeLessThan(added[2].createdAt);
+      expect(board.list().map((a) => a.id)).toEqual(added.map((a) => a.id));
+      expect(board.selectedId).toBe(added[2].id);
+
+      const name = (board as unknown as { dbName: string }).dbName;
+      const { Board } = await import('./board');
+      const again = new Board(name);
+      await again.open();
+      expect(again.list().map((a) => a.id)).toEqual(added.map((a) => a.id));
+      expect(again.selectedId).toBe(added[2].id);
+      again.close();
+    } finally {
+      IDBDatabase.prototype.transaction = origTx;
+    }
+  });
+
+  it('addMany([]) is a no-op with no transaction or change event', async () => {
+    const existing = await seed();
+    let readwriteTxCount = 0;
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (storeNames, mode, options) {
+      if (mode === 'readwrite') readwriteTxCount++;
+      return origTx.call(this, storeNames, mode, options);
+    };
+
+    let changeCount = 0;
+    board.addEventListener('change', () => changeCount++);
+
+    try {
+      const added = await board.addMany([]);
+      expect(added).toEqual([]);
+      expect(readwriteTxCount).toBe(0);
+      expect(changeCount).toBe(0);
+      expect(board.selectedId).toBe(existing.id);
+      expect(board.list().map((a) => a.id)).toEqual([existing.id]);
+    } finally {
+      IDBDatabase.prototype.transaction = origTx;
+    }
+  });
+
+  it('addMany leaves board state unchanged when the IndexedDB transaction aborts', async () => {
+    const existing = await seed();
+    let changeCount = 0;
+    board.addEventListener('change', () => changeCount++);
+
+    const db = (board as unknown as { db: IDBDatabase }).db;
+    const origTx = db.transaction.bind(db);
+    db.transaction = ((
+      storeNames: string | Iterable<string>,
+      mode?: IDBTransactionMode,
+      options?: IDBTransactionOptions,
+    ) => {
+      const tx = origTx(storeNames, mode, options);
+      if (mode === 'readwrite') {
+        queueMicrotask(() => tx.abort());
+      }
+      return tx;
+    }) as typeof db.transaction;
+
+    try {
+      await expect(
+        board.addMany([
+          {
+            mimeType: 'image/png',
+            blob: await testPng(20, 20),
+            width: 20,
+            height: 20,
+            source: 'upload',
+            parents: [],
+          },
+        ]),
+      ).rejects.toThrow();
+
+      expect(changeCount).toBe(0);
+      expect(board.list().map((a) => a.id)).toEqual([existing.id]);
+      expect(board.selectedId).toBe(existing.id);
+    } finally {
+      db.transaction = origTx;
+    }
+  });
+
+  it('decodeImageSizes decodes dimensions in input order with bounded concurrency', async () => {
+    expect(await decodeImageSizes([])).toEqual([]);
+    const blobs = await Promise.all([
+      testPng(32, 16),
+      testPng(48, 24),
+      testPng(64, 32),
+      testPng(80, 40),
+      testPng(96, 48),
+    ]);
+    const dims = await decodeImageSizes(blobs, 2);
+    expect(dims).toEqual([
+      { width: 32, height: 16 },
+      { width: 48, height: 24 },
+      { width: 64, height: 32 },
+      { width: 80, height: 40 },
+      { width: 96, height: 48 },
+    ]);
   });
 });
 

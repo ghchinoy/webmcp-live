@@ -38,6 +38,7 @@ import {
   withApiKeyHeader,
 } from './key-store';
 import { type AudioIO, LiveClient, type ToolChangePolicy } from './live-client';
+import { decodeImageSizes } from './media';
 import { ToolCallEvent, ToolHost, ToolLifecycleEvent } from './registry';
 import { nearestAspect, TOOLS } from './tools';
 
@@ -752,20 +753,21 @@ export class WebmcpLab extends LitElement {
       pending.resolve(files);
       return;
     }
-    for (const file of files) {
-      if (!/^image\/(png|jpeg|webp)$/.test(file.type)) continue;
-      const bmp = await createImageBitmap(file);
-      await this.board.add({
+    const valid = files.filter((file) =>
+      /^image\/(png|jpeg|webp)$/.test(file.type),
+    );
+    if (!valid.length) return;
+    const dims = await decodeImageSizes(valid);
+    await this.board.addMany(
+      valid.map((file, i) => ({
         mimeType: file.type,
         blob: file,
-        width: bmp.width,
-        height: bmp.height,
+        ...dims[i],
         source: 'upload',
         parents: [],
         name: file.name.slice(0, 60),
-      });
-      bmp.close();
-    }
+      })),
+    );
   }
 
   private async onUpload(e: Event): Promise<void> {

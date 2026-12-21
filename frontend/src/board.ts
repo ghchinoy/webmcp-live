@@ -37,6 +37,10 @@ export interface Asset {
   quality?: 'fast' | 'high';
 }
 
+export type AssetInput = Omit<Asset, 'id' | 'createdAt' | 'name'> & {
+  name?: string;
+};
+
 /** The JSON view of an asset that tools return (never the pixels). */
 export interface AssetSummary {
   asset_id: string;
@@ -151,27 +155,45 @@ export class Board extends EventTarget {
     return this.require(id);
   }
 
-  async add(
-    input: Omit<Asset, 'id' | 'createdAt' | 'name'> & { name?: string },
-  ): Promise<Asset> {
-    const id = `a${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    const asset: Asset = {
-      ...input,
-      id,
-      name:
-        input.name ||
-        `${input.source.replace(/_image$/, '')} ${this.assets.size + 1}`,
-      // Strictly increasing, so order is stable even within one millisecond.
-      createdAt: Math.max(
-        Date.now(),
-        ...[...this.assets.values()].map((x) => x.createdAt + 1),
-      ),
-    };
-    await this.put(asset);
-    this.assets.set(id, asset);
-    this.selectedId = id;
-    this.changed();
+  async add(input: AssetInput): Promise<Asset> {
+    const [asset] = await this.addMany([input]);
     return asset;
+  }
+
+  async addMany(inputs: AssetInput[]): Promise<Asset[]> {
+    if (!inputs.length) return [];
+    // Strictly increasing, so order is stable even within one millisecond.
+    const baseCreatedAt = Math.max(
+      Date.now(),
+      ...[...this.assets.values()].map((x) => x.createdAt + 1),
+    );
+    const baseSize = this.assets.size;
+    const usedIds = new Set(this.assets.keys());
+    const added: Asset[] = inputs.map((input, index) => {
+      let id: string;
+      do {
+        id = `a${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      } while (usedIds.has(id));
+      usedIds.add(id);
+      return {
+        ...input,
+        id,
+        name:
+          input.name ||
+          `${input.source.replace(/_image$/, '')} ${baseSize + index + 1}`,
+        createdAt: baseCreatedAt + index,
+      };
+    });
+    if (this.db) {
+      const tx = this.db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      for (const asset of added) store.put(asset);
+      await done(tx);
+    }
+    for (const asset of added) this.assets.set(asset.id, asset);
+    this.selectedId = added.at(-1)!.id;
+    this.changed();
+    return added;
   }
 
   select(id: string): Asset {
@@ -235,13 +257,6 @@ export class Board extends EventTarget {
     this.changed();
   }
 
-  private async put(a: Asset): Promise<void> {
-    if (!this.db) return;
-    const tx = this.db.transaction(STORE, 'readwrite');
-    tx.objectStore(STORE).put(a);
-    await done(tx);
-  }
-
   private changed(): void {
     this.dispatchEvent(new Event('change'));
   }
@@ -250,8 +265,10 @@ export class Board extends EventTarget {
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    tx.onerror = () =>
+      reject(tx.error ?? new DOMException('Transaction failed', 'AbortError'));
+    tx.onabort = () =>
+      reject(tx.error ?? new DOMException('Transaction aborted', 'AbortError'));
   });
 }
 
