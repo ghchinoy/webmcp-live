@@ -336,7 +336,9 @@ describe('Luminous 0.15–0.19 patterns in webmcp-lab', () => {
   it('shows and dismisses the upload-prompt modal when upload_image completes or is duplicated', async () => {
     const el = document.createElement('webmcp-lab') as WebmcpLab;
     document.body.append(el);
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.waitFor(() =>
+      expect(el.host.isRegistered('upload_image')).toBe(true),
+    );
     await el.updateComplete;
     const root = el.shadowRoot!;
 
@@ -353,7 +355,9 @@ describe('Luminous 0.15–0.19 patterns in webmcp-lab', () => {
       new AbortController().signal,
       'live',
     );
-    await el.updateComplete;
+    await vi.waitFor(() =>
+      expect(root.querySelector('dialog.upload-prompt')).not.toBeNull(),
+    );
     const dlg = root.querySelector<HTMLDialogElement>('dialog.upload-prompt');
     expect(dlg).not.toBeNull();
     expect(dlg!.open).toBe(true);
