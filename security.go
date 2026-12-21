@@ -57,29 +57,61 @@ func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// clientIP extracts the caller IP, preferring the first entry in
+// clientIP extracts the caller IP, preferring the first valid IP entry in
 // X-Forwarded-For (set by Cloud Run / Google Frontend) and falling back to
-// RemoteAddr.
+// RemoteAddr, or "unknown" if neither yields a valid IP address.
 func clientIP(r *http.Request) string {
 	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 		first, _, _ := strings.Cut(xff, ",")
-		first = strings.TrimSpace(first)
-		if ip := net.ParseIP(first); ip != nil {
+		if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
 			return ip.String()
 		}
-		if first != "" {
-			return first
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	if ip := net.ParseIP(remote); ip != nil {
+		return ip.String()
+	}
+	return "unknown"
+}
+
+// normalizeTraceID validates that raw is a 32-character non-zero hexadecimal
+// Cloud Trace ID and returns it normalized to lowercase ASCII hex.
+func normalizeTraceID(raw string) (string, bool) {
+	if len(raw) != 32 {
+		return "", false
+	}
+	var buf [32]byte
+	nonZero := false
+	for i := 0; i < 32; i++ {
+		c := raw[i]
+		switch {
+		case c >= '0' && c <= '9':
+			if c != '0' {
+				nonZero = true
+			}
+			buf[i] = c
+		case c >= 'a' && c <= 'f':
+			nonZero = true
+			buf[i] = c
+		case c >= 'A' && c <= 'F':
+			nonZero = true
+			buf[i] = c + ('a' - 'A')
+		default:
+			return "", false
 		}
 	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
+	if !nonZero {
+		return "", false
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return string(buf[:]), true
 }
 
 // requestLogger returns a slog.Logger enriched with remoteIP, path, and Cloud
-// Trace correlation fields extracted from X-Cloud-Trace-Context when present.
+// Trace correlation fields extracted from X-Cloud-Trace-Context when present
+// and valid.
 func requestLogger(r *http.Request) *slog.Logger {
 	attrs := []any{
 		"remoteIP", clientIP(r),
@@ -87,8 +119,7 @@ func requestLogger(r *http.Request) *slog.Logger {
 	}
 	if traceHeader := strings.TrimSpace(r.Header.Get("X-Cloud-Trace-Context")); traceHeader != "" {
 		traceID, _, _ := strings.Cut(traceHeader, "/")
-		traceID = strings.TrimSpace(traceID)
-		if traceID != "" {
+		if traceID, ok := normalizeTraceID(strings.TrimSpace(traceID)); ok {
 			proj := traceProjectID()
 			if proj != "" {
 				attrs = append(attrs, "logging.googleapis.com/trace", "projects/"+proj+"/traces/"+traceID)
