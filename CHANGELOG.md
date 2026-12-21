@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
+### Changed
+
+- **Multi-File Upload Performance (`frontend/src/board.ts`, `frontend/src/media.ts`, `frontend/src/app.ts`, `frontend/src/tools.ts`, PR #10):**
+  - Added `Board.addMany()` to persist multi-file uploads in a single atomic `readwrite` IndexedDB transaction with collision-safe IDs, strict `createdAt` ordering, rollback on abort, and a single `change` event (3.9× faster on 12 × 1024² PNG uploads).
+  - Added `decodeImageSizes(blobs, concurrency = 4)` for bounded parallel image dimension decoding across both drag-and-drop and the `upload_image` WebMCP tool.
+
+### Fixed
+
+- **Shared WebMCP Safety Metadata Parity (`frontend/src/tools.ts`, `FINDINGS.md`, PR #9):**
+  - Restored agent-agnostic `"Confirm with the user first."` instructions on `delete_asset` and `clear_board` so external WebMCP browser agents (which do not read `live.go`'s `systemInstruction`) receive explicit confirmation guidance alongside `consequentialHint: true`.
+  - Added `untrusted: true` (`untrustedContentHint: true`) to `add_text` and added automated contract tests in `frontend/src/tools.test.ts` and `frontend/src/registry.test.ts`.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added
@@ -50,6 +64,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - WCAG 2.2 `<board-thumbs>` semantic `<ul>` with 24×24 px sibling `<button>` delete controls and updated `/about` ("What is WebMCP?") explainer with canonical GitHub `FINDINGS.md` links.
   - One-time GCP bootstrap (`scripts/setup.sh`), Cloud Run deployment script (`scripts/deploy.sh`), deployment/production guides (`docs/deployment.md`, `docs/production-deployment.md`), and GitHub Actions CI.
 
-[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ghchinoy/webmcp-live/releases/tag/v0.1.0
