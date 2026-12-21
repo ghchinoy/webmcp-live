@@ -516,7 +516,7 @@ export const TOOLS: ToolDef[] = [
     name: 'delete_asset',
     title: 'Delete asset',
     description:
-      'Delete one asset from the board. The user can undo the deletion for a few seconds.',
+      'Delete one asset from the board. Confirm with the user first. The user can undo the deletion for a few seconds.',
     inputSchema: obj(
       {
         asset_id: {
@@ -543,7 +543,7 @@ export const TOOLS: ToolDef[] = [
     name: 'clear_board',
     title: 'Clear board',
     description:
-      'Delete every asset currently on the board. Destructive action; the user can undo it for a few seconds.',
+      'Delete every asset currently on the board. Destructive action; confirm with the user first. The user can undo it for a few seconds.',
     inputSchema: obj({}),
     consequential: true,
     async execute(_args, ctx) {
@@ -896,6 +896,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['text'],
     ),
+    untrusted: true,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
       const blob = await drawText(src.blob, src.mimeType, args);
