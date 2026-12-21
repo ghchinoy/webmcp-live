@@ -235,7 +235,7 @@ write_dashboard_json() {
             "dataSets": [
               {
                 "plotType": "STACKED_BAR",
-                "legendTemplate": "\${metric.label.response_code_class}",
+                "legendTemplate": "\${metric.labels.response_code_class}",
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
                     "filter": "metric.type=\"run.googleapis.com/request_count\" resource.type=\"cloud_run_revision\" resource.label.\"service_name\"=\"${SERVICE}\"",
@@ -306,7 +306,7 @@ write_dashboard_json() {
             "dataSets": [
               {
                 "plotType": "STACKED_AREA",
-                "legendTemplate": "\${metric.label.state}",
+                "legendTemplate": "\${metric.labels.state}",
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
                     "filter": "metric.type=\"run.googleapis.com/container/instance_count\" resource.type=\"cloud_run_revision\" resource.label.\"service_name\"=\"${SERVICE}\"",
@@ -363,7 +363,7 @@ write_dashboard_json() {
             "dataSets": [
               {
                 "plotType": "STACKED_BAR",
-                "legendTemplate": "\${metric.label.tool} (\${metric.label.caller})",
+                "legendTemplate": "\${metric.labels.tool} (\${metric.labels.caller})",
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
                     "filter": "metric.type=\"logging.googleapis.com/user/${M_TOOLS}\" resource.type=\"cloud_run_revision\"",
@@ -423,7 +423,7 @@ write_dashboard_json() {
             "dataSets": [
               {
                 "plotType": "STACKED_BAR",
-                "legendTemplate": "\${metric.label.path} (\${metric.label.quality})",
+                "legendTemplate": "\${metric.labels.path} (\${metric.labels.quality})",
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
                     "filter": "metric.type=\"logging.googleapis.com/user/${M_IMAGES}\" resource.type=\"cloud_run_revision\"",
@@ -455,7 +455,7 @@ write_dashboard_json() {
             "dataSets": [
               {
                 "plotType": "STACKED_BAR",
-                "legendTemplate": "\${metric.label.event}",
+                "legendTemplate": "\${metric.labels.event}",
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
                     "filter": "metric.type=\"logging.googleapis.com/user/${M_SECURITY}\" resource.type=\"cloud_run_revision\"",
