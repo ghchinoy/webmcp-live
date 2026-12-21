@@ -217,6 +217,16 @@ describe('about view', () => {
       3,
     );
     expect(root.querySelectorAll('.table table').length).toBeGreaterThan(3);
+    // All external repo/findings links must resolve cleanly in the SPA (no broken ../ links).
+    expect(root.querySelectorAll('article a[href^="../"]').length).toBe(0);
+    const findingsLink = root.querySelector<HTMLAnchorElement>(
+      'article a[href="https://github.com/ghchinoy/webmcp-live/blob/main/FINDINGS.md"]',
+    );
+    expect(findingsLink).not.toBeNull();
+    expect(findingsLink?.getAttribute('target')).toBe('_blank');
+    expect(findingsLink?.querySelector('code')?.textContent).toBe(
+      'FINDINGS.md',
+    );
     const diagrams = root.querySelectorAll<HTMLImageElement>(
       'article img[data-light-src][data-dark-src]',
     );
@@ -235,7 +245,7 @@ describe('about view', () => {
 describe('markdown plugin', () => {
   it('adds heading ids, a toc and safe external links', () => {
     const { html, toc } = renderMarkdown(
-      '# T\n\n## 1. Why `it` exists\n\n### Sub\n\n[spec](https://x.test) [in](#t)',
+      '# T\n\n## 1. Why `it` exists\n\n### Sub\n\n[`FINDINGS.md`](https://x.test) [in](#t)',
     );
     expect(slug('4. This app: the WebMCP path vs. the in-app registry')).toBe(
       '4-this-app-the-webmcp-path-vs-the-in-app-registry',
@@ -247,7 +257,9 @@ describe('markdown plugin', () => {
     expect(html).toContain(
       '<h2 id="1-why-it-exists">1. Why <code>it</code> exists</h2>',
     );
-    expect(html).toContain('target="_blank" rel="noopener"');
+    expect(html).toContain(
+      '<a href="https://x.test" target="_blank" rel="noopener"><code>FINDINGS.md</code></a>',
+    );
     expect(html).toContain('<a href="#t">in</a>');
   });
 });

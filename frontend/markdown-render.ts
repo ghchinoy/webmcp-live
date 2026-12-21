@@ -49,9 +49,13 @@ export function renderMarkdown(source: string): {
           toc.push({ id, text: text.replace(/[`*]/g, ''), depth });
         return `<h${depth} id="${id}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
       },
-      link({ href, text }: Tokens.Link) {
+      link(
+        this: { parser: { parseInline(t: Tokens.Generic[]): string } },
+        { href, tokens }: Tokens.Link,
+      ) {
         const ext = /^https?:/.test(href);
-        return `<a href="${href}"${ext ? ' target="_blank" rel="noopener"' : ''}>${text}</a>`;
+        const label = this.parser.parseInline(tokens);
+        return `<a href="${href}"${ext ? ' target="_blank" rel="noopener"' : ''}>${label}</a>`;
       },
     },
   });

@@ -3,10 +3,10 @@
 > **TL;DR**
 >
 > - **WebMCP lets a web page offer tools to AI agents.** Each tool has a name, a description, a JSON Schema for its input, and a JavaScript `execute` function.
-> - The page registers tools on **`document.modelContext`**. Agents find them with `getTools()` and run them with `executeTool()`.
+> - In Chrome 154–159 Origin Trial builds, the page registers tools on **`document.modelContext`** and agents discover/run them with `getTools()` and `executeTool()`. The latest W3C CG draft (Dec 2026) splits registration onto `window.toolManager` and execution onto `Tool.execute()` (see §7).
 > - **The tools run inside the open tab**, with the user's session, state and UI. The agent never scrapes the page or clicks buttons.
 > - Think of it as **Approved Tools where the server is the web app**. The browser provides the protocol, so the page isn't at all an MCP server.
-> - It is new: a W3C Community Group draft, shipping in Chrome 154 behind a flag or an Origin Trial. **Design for "WebMCP may not be there"** and keep a fallback.
+> - It is new: an active W3C Community Group draft, shipping in Chrome (Origin Trial from 149, verified flag-off on Chrome 159). **Design for "WebMCP may not be there"** and keep a fallback.
 
 This page explains WebMCP, shows how this app uses it with Gemini Live, and
 covers what we learned about making an application agent-capable.
@@ -104,16 +104,19 @@ A few more parts:
 The same registered tools serve both. This app tags every run in its Tool calls
 log: Gemini Live calls are untagged, its own UI shows _app UI_, and anything
 arriving through `document.modelContext` from outside (Chrome's agent,
-DevTools, an extension, the console) shows **other agent**. **Register once,
-and any agent can use them:** your own agent today, the browser's agent
-tomorrow, and assistive technology later.
+DevTools, an extension, a WebMCP-aware browser driver such as Riptide, or the
+console) shows **other agent**. **Register once, and any agent can use them:**
+your own agent today, the browser's agent tomorrow, and assistive technology
+later.
 
 ## 4. This app: the WebMCP path vs. the in-app registry
 
-This app is a voice image studio. The page registers its 17 tools (board,
-image model, ffmpeg edits) on load. When you start a voice session, the page
-reads the tool list and sends it to a small Go bridge. The bridge declares the
-tools to **Gemini Live** (`gemini-3.8-live`, audio) as function declarations.
+This app is a voice image studio powered by [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge).
+The page registers its 17 tools (board, image model, ffmpeg edits) on load.
+When you start a voice session, the page reads the tool list and sends it to a
+small Go bridge. The bridge declares the tools to **Gemini Live**
+(`gemini-4-live` on Gemini Developer API `v1beta` in BYOK / API-key mode, or
+`gemini-3.8-live` on Vertex AI `v1beta1`, audio) as function declarations.
 Each Live `toolCall` comes back to the page, runs, and the JSON result goes
 back as a `FunctionResponse`.
 
@@ -121,8 +124,8 @@ back as a `FunctionResponse`.
 
 The page uses one of two paths. The **badge in the header** shows which one:
 
-|                                        | **WebMCP path** (badge: _WebMCP: document.modelContext_)                                    | **In-app registry** (badge: _WebMCP: in-app registry_) |
-| -------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+|                                        | **WebMCP path** (badge: _WebMCP: document.modelContext_)                                    | **In-app registry** (badge: _WebMCP unavailable: in-app registry_) |
+| -------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
 | When                                   | Chrome 154+ with `#enable-webmcp-testing`, or on an origin with a WebMCP Origin Trial token | Any other browser, or Chrome without the flag/token    |
 | Registration                           | `document.modelContext.registerTool`                                                        | A `Map` inside the page                                |
 | Discovery / calls                      | `getTools()` / `executeTool()`, exactly like a third-party agent                            | Direct function calls                                  |
@@ -184,10 +187,12 @@ third-party agents will use.
 "fast" | "high"`; the server maps each tier to a model it controls. The
   model never chooses (or invents) a model ID, and swapping models is a
   server config change. The description says when "high" is worth the wait.
-- **Make results visible.** After a tool runs, this app sends the result image
-  to Live as a video frame ("see results"). The model can then describe or
-  check its own output ("the caption is cut off, let me move it"). Because the
-  agent runs in the page, it sees the rendered result directly.
+- **Make results visible.** After a tool runs, this app embeds a snapshot of
+  the result image directly inside the `FunctionResponse.Parts` payload ("see
+  results", [`FINDINGS.md` §1i](https://github.com/ghchinoy/webmcp-live/blob/main/FINDINGS.md#1i-same-turn-visual-tool-results-via-multimodal-functionresponseparts-2026-12-14)).
+  Because the image arrives inline with the tool result, the model can inspect
+  and describe its own output in the **same turn** ("the caption is cut off,
+  let me move it") instead of waiting for an asynchronous video frame.
 - **Granularity:** 17 small tools worked well. The model chained
   `generate → filter → add_text` from one sentence without passing IDs. Very
   coarse tools ("do_everything") hide intent; very fine ones make long chains.
@@ -217,20 +222,25 @@ closes. **Gemini Live can't change its tool list after setup**, so a WebMCP
 - **Superset (default):** declare everything at connect time. A call to a tool
   that has since gone away returns `{error: "… turned off …"}`. The
   conversation survives.
-- **Reconnect:** restart Live with the new list. The tools are accurate, but
-  the conversation is lost, because session resumption isn't available on
-  Vertex.
+- **Reconnect:** restart Live with the new list. On **Gemini Developer API
+  `v1beta`** (`gemini-4-live` / BYOK), `LiveClient` passes the stored native
+  `session_resumption_update` handle so conversation state is preserved without
+  replaying the greeting (and proactively reconnects on upstream `go_away`
+  notices, deferring until in-flight tool calls finish). On **Vertex AI
+  `v1beta1`**, session resumption is still dormant, so reconnect starts a fresh
+  conversation.
 
-For voice, the superset is usually the better trade.
+For voice on Vertex AI, `superset` is usually the better trade; on `v1beta`,
+`reconnect` preserves context across tool changes.
 
 ### 5.5 Budget for latency and cancellation
 
-| Step                                  | Typical                                                                      |
-| ------------------------------------- | ---------------------------------------------------------------------------- |
-| Bridge overhead (server ↔ page, JSON) | 20–30 ms locally, 70–90 ms deployed (through IAP)                            |
-| ffmpeg.wasm edit on a 1024² image     | 50–150 ms (first call also loads a 32 MB wasm)                               |
-| Canvas text                           | ~25 ms                                                                       |
-| Image model generate / edit           | `fast` (Nano Banana 2.1); `high` (Nano Banana 3, ~10 s); outliers of 16 s seen |
+| Step                                  | Typical                                                                                                |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Bridge overhead (server ↔ page, JSON) | 20–30 ms locally, 70–90 ms deployed on Cloud Run                                                       |
+| ffmpeg.wasm edit on a 1024² image     | ~40–150 ms warm; first call lazy-loads a ~8 MB Brotli-compressed `.wasm` (~725 ms cold on Cloud Run)   |
+| Canvas text                           | ~25 ms                                                                                                 |
+| Image model generate / edit           | `fast` (Nano Banana 2.1, ~3–10 s); `high` (Nano Banana 3, ~10 s); outliers of 16 s seen                |
 
 Users talk over slow calls. Wire the `AbortSignal` all the way down: here a
 Live `toolCallCancellation` aborts the page's signal, which aborts the fetch
@@ -289,7 +299,7 @@ annotations: `untrustedContentHint` (treat this output with care) and
 
 | Threat                       | Defence here                                                                                                                                                                                                                                                                                                                               |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Visitors invoking tools      | Tools only touch the visitor's own IndexedDB board. Everything that costs money (`/api/images/*`, Live) is behind **IAP**, same-origin only, with size caps. The server is the boundary; curl gets nothing a tool can't.                                                                                                                   |
+| Visitors invoking tools      | Tools only touch the visitor's own IndexedDB board. In **public BYOK mode** (as deployed at `webmcp-live.ghc.wtf`), each visitor supplies their own Gemini API key (stored only in browser IndexedDB and forwarded per request); the server holds zero API credentials, runs under a zero-IAM service account, and enforces same-origin checks, `TRUSTED_PROXY_HOPS` right-to-left IP resolution, per-IP rate limits, WebSocket session caps, and generic 502 responses. In **Vertex AI mode**, `/api/images/*` and Live sit behind **IAP**. In both modes, the server is the boundary; curl gets nothing a tool can't. |
 | Tool poisoning / name hijack | The page forwards a tool only if name, description and schema match what it registered. If another script took one of our names first, `registerTool` fails, the session **refuses to start**, and WebMCP diagnostics shows the conflict. The server adds a name allowlist and caps (32 tools, 1024-character descriptions, 8 KB schemas). |
 | Foreign scripts on the page  | `Content-Security-Policy` allows only same-origin scripts (plus wasm and the audio worklet), and `Permissions-Policy: tools=(self)` keeps cross-origin frames out of WebMCP. Fewer scripts means fewer possible hijackers.                                                                                                                 |
 | Tools as targets             | Typed, enum-only arguments; never raw ffmpeg commands.                                                                                                                                                                                                                                                                                     |
@@ -304,16 +314,16 @@ undo stays as the backstop.
 
 ## 7. Implementations (December 2026)
 
-|                                 | Chrome 154 (`154.0.8037.x`)                                                     | CG draft (Dec 2026 head)                                                                                                                              |
-| ------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| How to enable                   | `chrome://flags/#enable-webmcp-testing`, or an Origin Trial token on the origin | Spec head (rolling out across browsers)                                                                                                               |
-| `registerTool({ inputSchema })` | object                                                                          | object (+ `title`, `outputSchema`, `annotations.debugging`; throws `TypeError` if `toJSON()` yields a non-object)                                     |
-| Async readiness                 | not available                                                                   | `waitForToolsUntil(promise)` signals pending async tool registration                                                                                  |
-| `getTools()` items              | `RegisteredTool` dictionary (`window`, plain own properties)                    | `Tool` WebIDL interface (`source: WindowProxy?`, prototype getters: `JSON.stringify(t)` is `{}`, `{ ...t }` copies nothing, opaque registration UUID) |
-| `getTools()` → `inputSchema`    | **JSON string** (`undefined` if omitted)                                        | `object?` (**`null`** if omitted)                                                                                                                     |
-| `executeTool(tool, …)`          | `RegisteredTool` + **JSON string** `inputArguments`; rejections → `UnknownError`| genuine `Tool` instance + optional `object` `inputObject`; rejections → `OperationError`, stale handle → `NotFoundError`, unloaded doc → `AbortError` |
-| Events                          | `toolchange`                                                                    | `toolchange`, `toolactivated`, `toolcancel`                                                                                                           |
-| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)          |
+|                                 | Chrome 154 (`154.0.8037.x`)                                                     | Chrome 159 Origin Trial (verified flag-off)                                                                                                           | W3C CG Draft (Dec 2026 head, PR #416 & #420)                                                                                |
+| ------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| How to enable                   | `chrome://flags/#enable-webmcp-testing`, or an Origin Trial token on the origin | Origin Trial `Origin-Trial` header (no flags required)                                                                                                | Spec head (not yet shipped in stable/beta Chrome)                                                                           |
+| Registration surface            | `document.modelContext.registerTool(...)` (flat descriptor)                     | `document.modelContext.registerTool(...)` (`title`, `outputSchema`, `annotations`)                                                                    | `window.toolManager.registerTool({ name, execute, naturalLanguageProperties: { title, description, inputSchema, ... } })`   |
+| Async readiness                 | not available                                                                   | not yet on Chrome 159 OT prototype (safely feature-detected)                                                                                          | `window.toolManager.waitForToolsUntil(promise)`                                                                             |
+| `getTools()` items              | `RegisteredTool` dictionary (`window`, plain own properties)                    | `Tool` WebIDL interface (`source: WindowProxy?`, prototype getters: `JSON.stringify(t)` is `{}`, `{ ...t }` copies nothing, opaque registration UUID) | `Tool` WebIDL interface (`source: WindowProxy?`, `naturalLanguageProperties`, `Tool.execute()`)                             |
+| `getTools()` → `inputSchema`    | **JSON string** (`undefined` if omitted)                                        | **`object?`** (`null` if omitted); `outputSchema` also exposed                                                                                        | **`object?`** (`null` if omitted)                                                                                           |
+| Invocation                      | `executeTool(tool, JSON.stringify(args))`; rejections → `UnknownError`          | `executeTool(tool, argsObject)`; rejections → `OperationError`, stale handle → `NotFoundError`                                                        | `tool.execute(argsObject, { signal })` directly on the `Tool` handle                                                        |
+| Events                          | `toolchange`                                                                    | `toolchange`, `toolactivated`, `toolcancel` on `document.modelContext`                                                                                | `toolchange` on `document.modelContext`; `toolactivated`, `toolcancel` on `window.toolManager`                              |
+| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149–159+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)       | Upcoming browser releases (dual-surface support tracked in [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge)) |
 
 A small compatibility shim covers both:
 
@@ -356,38 +366,60 @@ don't assume the draft.
 
 ## 8. What we're still finding out
 
-Each question has notes in [`FINDINGS.md`](../FINDINGS.md).
+Detailed lab notes, raw timings, and Chrome version checks live in
+[`FINDINGS.md`](https://github.com/ghchinoy/webmcp-live/blob/main/FINDINGS.md)
+on GitHub (alongside the
+[deployment & production guides](https://github.com/ghchinoy/webmcp-live/tree/main/docs)
+and [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge)).
 
 **Settled so far**
 
-- **The bridge works** on real Chrome 154 WebMCP and deployed behind IAP
-  (after handling Chrome 154's string-typed schemas and arguments, §7).
-- **Tool descriptions steer behaviour:** the agent announces slow tools and
-  picks `quality: "high"` only when asked.
+- **Origin Trial works with zero flags on Chrome 159:** verified on a fresh
+  profile at `webmcp-live.ghc.wtf` with `object`-typed `inputSchema`,
+  `outputSchema`, and `executeTool()` arguments across all 17 tools
+  ([`FINDINGS.md` §1j](https://github.com/ghchinoy/webmcp-live/blob/main/FINDINGS.md#1j-webmcp-origin-trial-flag-off--ffmpegwasm-cloud-run-coldcached-load-2026-12-17)),
+  while retaining compatibility with Chrome 154's string-typed draft (§7).
+- **External browser agents work on the same tool surface:** a headless
+  WebMCP-aware browser driver (`Riptide`) discovered and executed 6 consecutive
+  tools (`generate_image`, `edit_image`, `add_text`, `filter_image`,
+  `delete_asset`, `describe_board`) directly through `document.modelContext`,
+  tagged as **other agent** in the UI and telemetry logs.
 - **Same-turn visual tool results:** `ToolRunner` embeds result PNG/JPEG
   snapshots directly inside `FunctionResponse.Parts` (`VisualResultInlineParts`,
-  verified 6/6 across `gemini-4-live` and `gemini-3.8-live`), so the model can
-  inspect the output in the same turn without waiting for an asynchronous video
-  frame.
+  verified 6/6 across `gemini-4-live` and `gemini-3.8-live`,
+  [`FINDINGS.md` §1i](https://github.com/ghchinoy/webmcp-live/blob/main/FINDINGS.md#1i-same-turn-visual-tool-results-via-multimodal-functionresponseparts-2026-12-14)),
+  so the model inspects its output in the same turn.
+- **Fast lazy `ffmpeg.wasm` loads:** build-time Brotli pre-compression shrinks
+  `ffmpeg-core.wasm` from 30.74 MiB to 7.98 MiB over the wire, cutting Cloud Run
+  cold load from 2.26 s to **725 ms** (38 ms warm worker).
+- **Native session resumption & `go_away` reconnect (`v1beta`):** `gemini-4-live`
+  preserves conversation state across `toolchange` reconnects and server
+  rollovers, with automatic fresh-session fallback if a handle expires.
+- **Tool descriptions steer behaviour:** the agent announces slow tools and
+  picks `quality: "high"` only when asked.
 
 **Open**
 
+- **Dual-surface WebMCP adoption (`PR #416` / `PR #420`):** adding
+  `window.toolManager` + `naturalLanguageProperties` and `Tool.execute()`
+  upstream in `@ghchinoy/livebridge` as Chrome/Edge roll out the split surface.
 - **Mid-session tool changes:** how well the model recovers from "turned off"
-  errors over a long conversation.
+  errors over a long conversation in `superset` mode.
 - **Barge-in** while a slow tool is running, and duplicate calls (Live
   sometimes sends the same call twice).
 - **Aggregate vs. fine-grained tools:** an `edit_image_ops` variant that
   takes a list of operations.
-- **Other agents on the same tools:** Chrome's built-in agent and DevTools'
-  WebMCP support, alongside Gemini Live.
+- **Built-in browser agents:** testing Chrome's built-in agent and DevTools'
+  WebMCP panel side by side with Gemini Live.
 
 ## 9. Try it
 
-1. Open the app in Chrome 154+. For the WebMCP path, enable
-   `#enable-webmcp-testing` (not needed once the site has an Origin Trial
-   token for its origin). Check the badge. If the server is running in BYOK
-   mode (`WEBMCP_AUTH_MODE=byok`), click **Set Gemini API key** in the header
-   to save your Gemini Developer API key locally in browser IndexedDB.
+1. Open the app in Chrome 154+ (on `webmcp-live.ghc.wtf`, the Origin Trial
+   activates WebMCP automatically with no flags; locally, enable
+   `#enable-webmcp-testing`). Check the header badge. In BYOK mode
+   (`WEBMCP_AUTH_MODE=byok`), click **Set Gemini API key** in the header to
+   save your Gemini Developer API key locally in browser IndexedDB (and pick a
+   voice in _Experiment settings_—default is `Callirrhoe`).
 2. Click **Start voice session** and try:
    - "Make a poster of a lighthouse at dusk, square."
    - "Make it black and white and add the title _Harbor Nights_ at the bottom."
