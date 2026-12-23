@@ -58,6 +58,12 @@ export interface ToolDef {
   title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /**
+   * JSON Schema describing the tool's successful JSON result. Error and
+   * cancellation paths resolve as `{ error: string }` at the `ToolHost`
+   * wrapper level rather than polluting every success schema with error-only
+   * fields.
+   */
   outputSchema?: Record<string, unknown>;
   /** Read-only tools can run without user-visible side effects. */
   readOnly?: boolean;
@@ -89,6 +95,209 @@ const obj = (properties: Record<string, unknown>, required: string[] = []) => ({
   properties,
   ...(required.length ? { required } : {}),
 });
+
+// --- reusable output schemas ----------------------------------------------
+// These describe successful tool results; ToolHost normalizes thrown errors
+// and cancellations into `{ error: string }` outside the per-tool schemas.
+
+const ASSET_SUMMARY_PROPERTIES: Record<string, unknown> = {
+  asset_id: {
+    type: 'string',
+    description: 'Unique identifier for this board asset.',
+  },
+  name: {
+    type: 'string',
+    description: 'Display name of the asset.',
+  },
+  kind: {
+    type: 'string',
+    enum: ['image', 'animation'],
+    description: 'Whether the asset is a still image or an animation.',
+  },
+  mime_type: {
+    type: 'string',
+    description:
+      'MIME type of the asset (for example, image/png or video/mp4).',
+  },
+  width: {
+    type: 'integer',
+    description: 'Asset width in pixels.',
+  },
+  height: {
+    type: 'integer',
+    description: 'Asset height in pixels.',
+  },
+  source: {
+    type: 'string',
+    description: 'Tool or origin that created the asset.',
+  },
+  parents: {
+    type: 'array',
+    items: { type: 'string' },
+    description: 'IDs of board assets this asset was derived from.',
+  },
+  prompt: {
+    type: 'string',
+    description:
+      'Prompt, edit instruction, or caption text used to create the asset, when applicable.',
+  },
+  quality: {
+    type: 'string',
+    enum: ['fast', 'high'],
+    description:
+      'Quality tier used to generate or edit the asset, when applicable.',
+  },
+};
+
+const ASSET_SUMMARY_REQUIRED = [
+  'asset_id',
+  'name',
+  'kind',
+  'mime_type',
+  'width',
+  'height',
+  'source',
+  'parents',
+];
+
+const ASSET_SUMMARY_SCHEMA = obj(
+  ASSET_SUMMARY_PROPERTIES,
+  ASSET_SUMMARY_REQUIRED,
+);
+
+const createdAssetOutput = (
+  extraProperties: Record<string, unknown> = {},
+  extraRequired: string[] = [],
+) =>
+  obj(
+    {
+      ...ASSET_SUMMARY_PROPERTIES,
+      ...extraProperties,
+      selected: {
+        type: 'boolean',
+        description: 'Whether the asset is now selected on the board.',
+      },
+    },
+    [...ASSET_SUMMARY_REQUIRED, ...extraRequired, 'selected'],
+  );
+
+const LIST_ASSETS_OUTPUT = obj(
+  {
+    count: {
+      type: 'integer',
+      description: 'Total number of assets currently on the board.',
+    },
+    selected: {
+      type: ['string', 'null'],
+      description:
+        'ID of the currently selected asset, or null if none is selected.',
+    },
+    assets: {
+      type: 'array',
+      items: ASSET_SUMMARY_SCHEMA,
+      description:
+        'Summaries of all assets on the board, ordered oldest to newest.',
+    },
+  },
+  ['count', 'selected', 'assets'],
+);
+
+const DESCRIBE_BOARD_OUTPUT = obj(
+  {
+    count: {
+      type: 'integer',
+      description: 'Total number of assets currently on the board.',
+    },
+    selected: {
+      ...ASSET_SUMMARY_SCHEMA,
+      type: ['object', 'null'],
+      description:
+        'Summary of the currently selected asset, or null if the board is empty.',
+    },
+  },
+  ['count', 'selected'],
+);
+
+const SELECTED_ASSET_OUTPUT = createdAssetOutput();
+
+const UPLOAD_IMAGE_OUTPUT = createdAssetOutput(
+  {
+    uploaded: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'IDs of all uploaded assets added to the board, in order.',
+    },
+    count: {
+      type: 'integer',
+      description: 'Number of images uploaded to the board.',
+    },
+  },
+  ['uploaded', 'count'],
+);
+
+const DELETE_ASSET_OUTPUT = obj(
+  {
+    deleted: {
+      type: 'string',
+      description: 'ID of the deleted asset.',
+    },
+    remaining: {
+      type: 'integer',
+      description: 'Number of assets remaining on the board.',
+    },
+    undo_available: {
+      type: 'boolean',
+      description: 'Whether the user can still undo this deletion.',
+    },
+  },
+  ['deleted', 'remaining', 'undo_available'],
+);
+
+const CLEAR_BOARD_OUTPUT = obj(
+  {
+    deleted: {
+      type: 'integer',
+      description: 'Number of assets removed from the board.',
+    },
+    undo_available: {
+      type: 'boolean',
+      description: 'Whether the user can still undo clearing the board.',
+    },
+  },
+  ['deleted', 'undo_available'],
+);
+
+const AI_IMAGE_OUTPUT = createdAssetOutput(
+  {
+    model_ms: {
+      type: 'integer',
+      description:
+        'Image generation latency reported by the backend in milliseconds.',
+    },
+    model: {
+      type: 'string',
+      description: 'Backend image model identifier that produced the image.',
+    },
+  },
+  ['prompt', 'quality', 'model_ms', 'model'],
+);
+
+const FFMPEG_ASSET_OUTPUT = createdAssetOutput(
+  {
+    ffmpeg_ms: {
+      type: 'integer',
+      description: 'Total local FFmpeg processing time in milliseconds.',
+    },
+    ffmpeg_load_ms: {
+      type: 'integer',
+      description:
+        'One-time FFmpeg runtime load time in milliseconds, included when the worker was freshly initialized.',
+    },
+  },
+  ['ffmpeg_ms'],
+);
+
+const ADD_TEXT_OUTPUT = createdAssetOutput({}, ['prompt']);
 
 function created(
   asset: Asset,
@@ -403,6 +612,7 @@ export const TOOLS: ToolDef[] = [
     description:
       'List every image and animation on the board (IDs, sizes, how each was made). The newest is last.',
     inputSchema: obj({}),
+    outputSchema: LIST_ASSETS_OUTPUT,
     readOnly: true,
     untrusted: true,
     async execute(_args, ctx) {
@@ -422,6 +632,7 @@ export const TOOLS: ToolDef[] = [
     description:
       'Summarize the board: how many assets, which is selected, and the selected asset details.',
     inputSchema: obj({}),
+    outputSchema: DESCRIBE_BOARD_OUTPUT,
     readOnly: true,
     untrusted: true,
     async execute(_args, ctx) {
@@ -451,6 +662,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['asset_id'],
     ),
+    outputSchema: SELECTED_ASSET_OUTPUT,
     untrusted: true,
     async execute(args, ctx) {
       const a = ctx.board.select(String(args.asset_id ?? ''));
@@ -469,6 +681,7 @@ export const TOOLS: ToolDef[] = [
           'Optional short message shown to the user explaining what image to pick or drop.',
       },
     }),
+    outputSchema: UPLOAD_IMAGE_OUTPUT,
     untrusted: true,
     async execute(args, ctx) {
       if (!ctx.pickFiles) {
@@ -528,6 +741,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['asset_id'],
     ),
+    outputSchema: DELETE_ASSET_OUTPUT,
     consequential: true,
     async execute(args, ctx) {
       const a = ctx.board.require(args.asset_id);
@@ -547,6 +761,7 @@ export const TOOLS: ToolDef[] = [
     description:
       'Delete every asset currently on the board. Destructive action; confirm with the user first. The user can undo it for a few seconds.',
     inputSchema: obj({}),
+    outputSchema: CLEAR_BOARD_OUTPUT,
     consequential: true,
     async execute(_args, ctx) {
       const removed = await ctx.board.clear();
@@ -581,6 +796,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['prompt'],
     ),
+    outputSchema: AI_IMAGE_OUTPUT,
     untrusted: true,
     async execute(args, ctx) {
       const prompt = text(args.prompt, 'prompt', 4000);
@@ -637,6 +853,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['instruction'],
     ),
+    outputSchema: AI_IMAGE_OUTPUT,
     untrusted: true,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
@@ -708,6 +925,7 @@ export const TOOLS: ToolDef[] = [
           'Bottom crop boundary as a fraction of image height (1 = bottom edge).',
       },
     }),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
       return runFfmpeg(
@@ -747,6 +965,7 @@ export const TOOLS: ToolDef[] = [
           'Target height in pixels; width scales proportionally when omitted.',
       },
     }),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
       return runFfmpeg(
@@ -776,6 +995,7 @@ export const TOOLS: ToolDef[] = [
         description: 'Mirror direction applied to the image.',
       },
     }),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
       return runFfmpeg(
@@ -825,6 +1045,7 @@ export const TOOLS: ToolDef[] = [
         description: 'Hue rotation angle in degrees (0 = unchanged).',
       },
     }),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
       return runFfmpeg(
@@ -850,6 +1071,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['filter'],
     ),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
       return runFfmpeg(
@@ -898,6 +1120,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['text'],
     ),
+    outputSchema: ADD_TEXT_OUTPUT,
     untrusted: true,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
@@ -942,6 +1165,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['asset_ids'],
     ),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const inputs = manyAssets(ctx, args.asset_ids, 2, 4);
       return runFfmpeg(
@@ -990,6 +1214,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['asset_ids'],
     ),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const inputs = manyAssets(ctx, args.asset_ids, 2, 12);
       const job = animationJob(
@@ -1021,6 +1246,7 @@ export const TOOLS: ToolDef[] = [
       },
       ['format'],
     ),
+    outputSchema: FFMPEG_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
       return runFfmpeg(
