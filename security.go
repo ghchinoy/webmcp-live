@@ -32,6 +32,7 @@ const (
 	staleBucketAge             = 5 * time.Minute
 	defaultMaxTotalSessions    = 20
 	defaultMaxSessionsPerIP    = 2
+	sessionIDHeader            = "X-Session-Id"
 )
 
 var (
@@ -53,8 +54,15 @@ func allowOrigin(r *http.Request) bool {
 	return originPolicy.Allows(r)
 }
 
+// sameOrigin validates the request origin against originPolicy, rejecting
+// disallowed origins with 403 Forbidden (without CORS headers). For allowed
+// requests carrying a non-empty Origin header it emits CORS response headers
+// and overrides Cross-Origin-Resource-Policy to cross-origin so browsers can
+// read the response body. OPTIONS preflight requests are answered directly
+// with 204 No Content.
 func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Vary", "Origin")
 		if !allowOrigin(r) {
 			requestLogger(r).Warn("origin rejected",
 				"event", "origin_rejected",
@@ -64,7 +72,20 @@ func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "Origin not allowed", http.StatusForbidden)
 			return
 		}
-		next(w, r)
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
+		}
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+apiKeyHeader+", "+sessionIDHeader)
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if next != nil {
+			next(w, r)
+		}
 	}
 }
 
@@ -174,7 +195,7 @@ func requestLogger(r *http.Request) *slog.Logger {
 		"remoteIP", clientIP(r),
 		"path", r.URL.Path,
 	}
-	if sid := normalizeSessionID(r.Header.Get("X-Session-Id")); sid != "" {
+	if sid := normalizeSessionID(r.Header.Get(sessionIDHeader)); sid != "" {
 		attrs = append(attrs, "sid", sid)
 	}
 	if traceHeader := strings.TrimSpace(r.Header.Get("X-Cloud-Trace-Context")); traceHeader != "" {

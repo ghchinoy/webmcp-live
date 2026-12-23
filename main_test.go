@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ghchinoy/livebridge"
 	"google.golang.org/genai"
 )
 
@@ -1068,6 +1069,168 @@ func TestToolTelemetry(t *testing.T) {
 		}
 		if buf.Len() != 0 {
 			t.Errorf("expected no log when disabled, got %q", buf.String())
+		}
+	})
+}
+
+func TestAPICORS(t *testing.T) {
+	const allowedOrigin = "https://allowed.example"
+	const evilOrigin = "https://evil.example"
+
+	origPolicy := originPolicy
+	originPolicy = livebridge.NewOriginPolicy(allowedOrigin)
+	t.Cleanup(func() {
+		originPolicy = origPolicy
+	})
+
+	h := newMux(config{distDir: t.TempDir(), authMode: authModeBYOK}, &imageService{}, &liveBridge{})
+
+	t.Run("allowlisted_get_config_sets_cors_and_corp_headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://api.example.test/api/config", nil)
+		req.Header.Set("Origin", allowedOrigin)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != allowedOrigin {
+			t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, allowedOrigin)
+		}
+		if got := w.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+			t.Errorf("Vary = %q, want Origin", got)
+		}
+		if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
+			t.Errorf("Cross-Origin-Resource-Policy = %q, want cross-origin", got)
+		}
+	})
+
+	t.Run("allowlisted_post_telemetry_sets_cors_and_corp_headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "http://api.example.test/api/telemetry", strings.NewReader(`{"tool":"list_assets","caller":"app","ok":true,"ms":5}`))
+		req.Header.Set("Origin", allowedOrigin)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204 (%s)", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != allowedOrigin {
+			t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, allowedOrigin)
+		}
+		if got := w.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+			t.Errorf("Vary = %q, want Origin", got)
+		}
+		if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
+			t.Errorf("Cross-Origin-Resource-Policy = %q, want cross-origin", got)
+		}
+	})
+
+	t.Run("allowlisted_options_preflight_on_api_routes", func(t *testing.T) {
+		for _, path := range []string{"/api/config", "/api/telemetry", "/api/images/generate", "/api/images/edit"} {
+			req := httptest.NewRequest(http.MethodOptions, "http://api.example.test"+path, nil)
+			req.Header.Set("Origin", allowedOrigin)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Errorf("%s: status = %d, want 204", path, w.Code)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Origin"); got != allowedOrigin {
+				t.Errorf("%s: Access-Control-Allow-Origin = %q, want %q", path, got, allowedOrigin)
+			}
+			if got := w.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+				t.Errorf("%s: Vary = %q, want Origin", path, got)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
+				t.Errorf("%s: Access-Control-Allow-Methods = %q, want GET, POST, OPTIONS", path, got)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Content-Type") || !strings.Contains(got, apiKeyHeader) || !strings.Contains(got, sessionIDHeader) {
+				t.Errorf("%s: Access-Control-Allow-Headers = %q, want Content-Type, %s, and %s", path, got, apiKeyHeader, sessionIDHeader)
+			}
+			if got := w.Header().Get("Access-Control-Max-Age"); got != "600" {
+				t.Errorf("%s: Access-Control-Max-Age = %q, want 600", path, got)
+			}
+			if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
+				t.Errorf("%s: Cross-Origin-Resource-Policy = %q, want cross-origin", path, got)
+			}
+		}
+	})
+
+	t.Run("options_preflight_does_not_consume_image_rate_limit", func(t *testing.T) {
+		for i := 0; i < 15; i++ {
+			req := httptest.NewRequest(http.MethodOptions, "http://api.example.test/api/images/generate", nil)
+			req.Header.Set("Origin", allowedOrigin)
+			req.RemoteAddr = "198.51.100.77:50000"
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusNoContent {
+				t.Fatalf("preflight %d: status = %d, want 204", i, w.Code)
+			}
+		}
+	})
+
+	t.Run("disallowed_origin_rejected_with_403_and_no_cors_headers", func(t *testing.T) {
+		cases := []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodOptions, "/api/config", ""},
+			{http.MethodOptions, "/api/telemetry", ""},
+			{http.MethodOptions, "/api/images/generate", ""},
+			{http.MethodOptions, "/api/images/edit", ""},
+			{http.MethodPost, "/api/telemetry", `{"tool":"list_assets","caller":"app","ok":true,"ms":5}`},
+			{http.MethodPost, "/api/images/generate", `{"prompt":"cat"}`},
+		}
+		for _, tc := range cases {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			req := httptest.NewRequest(tc.method, "http://api.example.test"+tc.path, body)
+			req.Header.Set("Origin", evilOrigin)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("%s %s: status = %d, want 403", tc.method, tc.path, w.Code)
+			}
+			if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("%s %s: unexpected Access-Control-Allow-Origin = %q", tc.method, tc.path, got)
+			}
+			if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+				t.Errorf("%s %s: Cross-Origin-Resource-Policy = %q, want same-origin", tc.method, tc.path, got)
+			}
+		}
+	})
+
+	t.Run("same_origin_without_origin_header_omits_acao_and_keeps_corp", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://api.example.test/api/config", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want empty", got)
+		}
+		if got := w.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+			t.Errorf("Vary = %q, want Origin", got)
+		}
+		if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+			t.Errorf("Cross-Origin-Resource-Policy = %q, want same-origin", got)
+		}
+	})
+
+	t.Run("health_keeps_same_origin_corp_without_cors_headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://api.example.test/health", nil)
+		req.Header.Set("Origin", allowedOrigin)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+			t.Errorf("Cross-Origin-Resource-Policy = %q, want same-origin", got)
+		}
+		if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Errorf("Access-Control-Allow-Origin = %q, want empty", got)
 		}
 	})
 }
