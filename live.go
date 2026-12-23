@@ -78,8 +78,8 @@ type liveBridge struct {
 }
 
 // isGeminiAPIOnlyLiveModel reports whether model is a Gemini Developer API
-// (v1beta) Bidi Live model that supports unified ThinkingLevel (gemini-live-1,
-// gemini-4-live). Excludes duplex-only models (Interactions API only).
+// (v1beta)-only Bidi Live model (gemini-live-1, gemini-4-live). Excludes
+// duplex-only models (Interactions API only).
 func isGeminiAPIOnlyLiveModel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	m = strings.TrimPrefix(m, "models/")
@@ -89,12 +89,8 @@ func isGeminiAPIOnlyLiveModel(model string) bool {
 	return strings.HasPrefix(m, "gemini-live-") || strings.HasPrefix(m, "gemini-4-live")
 }
 
-func supportsThinkingLevel(model string) bool {
-	return isGeminiAPIOnlyLiveModel(model)
-}
-
 func effectiveThinkingLevel(model, requested string) genai.ThinkingLevel {
-	if !supportsThinkingLevel(model) {
+	if !livebridge.SupportsThinkingLevel(model, "") {
 		return ""
 	}
 	switch strings.ToUpper(strings.TrimSpace(requested)) {

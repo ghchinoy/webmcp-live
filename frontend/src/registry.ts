@@ -65,55 +65,7 @@ export type Caller = WebmcpCaller;
  * `document.modelContext`, and an in-app fallback registry).
  */
 export class ToolHost extends WebmcpToolHost<ToolContext> {
-  // Ref-counted actual tool executions. Works around @ghchinoy/livebridge
-  // <= 0.11.0 adding toolName to `this.running` inside the browser
-  // `toolactivated` listener (livebridge-5uy): Chrome 159 dispatches
-  // `toolactivated` asynchronously after fast microtask tools like
-  // `list_assets` have already completed, which otherwise leaves `toolName`
-  // stuck in `this.running` forever.
-  private readonly activeCounts = new Map<string, number>();
-
   override register(defs: readonly ToolDef[]): Promise<void> {
-    const wrapped: ToolDef[] = defs.map((def) => ({
-      ...def,
-      execute: async (args, ctx) => {
-        const prev = this.activeCounts.get(def.name) ?? 0;
-        this.activeCounts.set(def.name, prev + 1);
-        if (prev === 0) {
-          this.running.add(def.name);
-          super.dispatchEvent(new Event('running'));
-        }
-        try {
-          return await def.execute(args, ctx);
-        } finally {
-          const next = (this.activeCounts.get(def.name) ?? 1) - 1;
-          if (next <= 0) {
-            this.activeCounts.delete(def.name);
-            this.running.delete(def.name);
-          } else {
-            this.activeCounts.set(def.name, next);
-          }
-          super.dispatchEvent(new Event('running'));
-        }
-      },
-    }));
-    return super.register(wrapped);
-  }
-
-  override dispatchEvent(event: Event): boolean {
-    if (event.type === 'running') {
-      // Sync `this.running` to ref-counted actual executions:
-      // - Scrub stale entries re-added by async `toolactivated` after completion.
-      // - Preserve entries still in flight when an overlapping call finishes.
-      for (const name of [...this.running]) {
-        if (!this.activeCounts.get(name)) {
-          this.running.delete(name);
-        }
-      }
-      for (const [name, count] of this.activeCounts) {
-        if (count > 0) this.running.add(name);
-      }
-    }
-    return super.dispatchEvent(event);
+    return super.register(defs);
   }
 }

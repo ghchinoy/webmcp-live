@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **Upgraded `livebridge` to `v0.12.0` (`go.mod`, `frontend/package.json`, `frontend/src/registry.ts`, `live.go`):**
+  - Removed the temporary `ToolHost` ref-counted `running` workaround in `frontend/src/registry.ts` now that `@ghchinoy/livebridge` `v0.12.0` fixes the Chrome 159 post-completion `toolactivated` leak and ref-counts concurrent executions natively (regression test retained).
+  - Replaced local `supportsThinkingLevel` in `live.go` with `livebridge.SupportsThinkingLevel(model, "")`.
+
 ## [0.2.1] - 2026-12-23
 
 ### Fixed
