@@ -5,8 +5,8 @@
 | Mode | `WEBMCP_AUTH_MODE` | Credentials | Live default | Image backend | Browser key UI |
 | --- | --- | --- | --- | --- | --- |
 | **Enterprise Cloud (Vertex AI)** | `vertex` | Server ADC (`GOOGLE_CLOUD_PROJECT`) | `gemini-3.8-live` (`us-central1`) | Vertex AI (`global`) | Hidden |
-| **Server Developer API** | `gemini-api` | Server `GEMINI_API_KEY` | `gemini-3.8-live` (or `gemini-4-live`) on `v1beta` | Developer API `v1beta` (or Vertex `global` if `GOOGLE_CLOUD_PROJECT` is also set) | Hidden |
-| **End-User BYOK (Strict)** | `byok` | **Browser-only** `GEMINI_API_KEY` stored in IndexedDB | `gemini-4-live` (`v1beta`) | Developer API `v1beta` | Shown (auto-opens when empty) |
+| **Server Developer API** | `gemini-api` | Server `GEMINI_API_KEY` | `gemini-live-1` (or `gemini-4-live` / `gemini-3.8-live`) on `v1beta` | Developer API `v1beta` (or Vertex `global` if `GOOGLE_CLOUD_PROJECT` is also set) | Hidden |
+| **End-User BYOK (Strict)** | `byok` | **Browser-only** `GEMINI_API_KEY` stored in IndexedDB | `gemini-live-1` (`v1beta`) | Developer API `v1beta` | Shown (auto-opens when empty) |
 
 ---
 
@@ -23,7 +23,7 @@ flowchart LR
   subgraph BYOK["Mode B · byok (End-User IndexedDB Key Only)"]
     direction LR
     BB["Browser tab<br/>IndexedDB: webmcp-live-keys"] -- "WS setupMessage.apiKey (wss://)<br/>REST X-Gemini-Api-Key header" --> BS["Go server<br/>(zero server credentials;<br/>ephemeral per-session pool)"]
-    BS -- "User's GEMINI_API_KEY" --> DAPI["Gemini Developer API v1beta<br/>gemini-4-live · Nano Banana 2.1 / 3"]
+    BS -- "User's GEMINI_API_KEY" --> DAPI["Gemini Developer API v1beta<br/>gemini-live-1 · Nano Banana 2.1 / 3"]
   end
 ```
 
@@ -51,7 +51,7 @@ See **[docs/deployment.md](deployment.md)** for full Cloud Run setup, zero-IAM s
 In `byok` mode:
 - `buildServerPools()` always leaves server Live and Image client pools `nil` regardless of host environment variables.
 - `GET /api/config` returns `{"authMode":"byok","requiresClientKey":true,"allowClientKey":true,...}` with `Cache-Control: no-store`.
-- If `GEMINI_LIVE_MODEL` is not explicitly set, Live defaults to **`gemini-4-live`** (`v1beta`, `ThinkingLevel: MINIMAL`). Both `gemini-nano-banana-2.1` (`fast`) and `gemini-nano-banana-3` (`high`) run natively on Developer API `v1beta`.
+- If `GEMINI_LIVE_MODEL` is not explicitly set, Live defaults to **`gemini-live-1`** (`v1beta`, `ThinkingLevel: MINIMAL`). Both `gemini-nano-banana-2.1` (`fast`) and `gemini-nano-banana-3` (`high`) run natively on Developer API `v1beta`.
 
 ---
 
@@ -63,8 +63,8 @@ In `byok` mode:
 | --- | --- | --- |
 | `WEBMCP_AUTH_MODE` | `""` *(auto)* | `vertex`, `gemini-api`, or `byok` |
 | `ALLOW_CLIENT_API_KEY` | `false` | Optional hybrid switch (`true`/`1`) allowing a browser key alongside a server-configured backend; implicitly `true` in `byok` |
-| `GEMINI_LIVE_MODEL` | `gemini-3.8-live` (`gemini-4-live` in `byok`) | Explicit `GEMINI_LIVE_MODEL` always wins |
-| `GEMINI_LIVE_THINKING_LEVEL` | `MINIMAL` *(on `gemini-4-live`)* | `MINIMAL`, `LOW`, `MEDIUM`, `HIGH` (omitted on `gemini-3.8-live`) |
+| `GEMINI_LIVE_MODEL` | `gemini-3.8-live` (`gemini-live-1` in `byok` / `gemini-api`) | Explicit `GEMINI_LIVE_MODEL` always wins |
+| `GEMINI_LIVE_THINKING_LEVEL` | `MINIMAL` *(on `gemini-live-1` / `gemini-4-live`)* | `MINIMAL`, `LOW`, `MEDIUM`, `HIGH` (omitted on `gemini-3.8-live`) |
 | `GEMINI_LIVE_VOICE` | `Callirrhoe` | Prebuilt voice (`v1beta` also accepts extended voices from `GET /v1beta/voices?type=prebuilt`) |
 | `GEMINI_IMAGE_MODEL` | `gemini-nano-banana-2.1` | `quality: "fast"` |
 | `GEMINI_IMAGE_MODEL_HIGH` | `gemini-nano-banana-3` | `quality: "high"` |
@@ -74,9 +74,9 @@ In `byok` mode:
 ### Auto-Inference Precedence (when `WEBMCP_AUTH_MODE` is unset)
 
 1. If `GEMINI_LIVE_BACKEND` is explicitly set (`vertex` or `gemini-api`), validate its required credential (`GOOGLE_CLOUD_PROJECT` or `GEMINI_API_KEY`) and use it.
-2. Else if `GOOGLE_GENAI_USE_VERTEXAI=false`, OR `GEMINI_LIVE_MODEL` starts with `gemini-4-live`, OR (`GOOGLE_CLOUD_PROJECT == ""` and `GEMINI_API_KEY != ""`) → **`gemini-api`** (requires `GEMINI_API_KEY`; if `GOOGLE_CLOUD_PROJECT` is *also* set, image calls still route to Vertex `global`).
+2. Else if `GOOGLE_GENAI_USE_VERTEXAI=false`, OR `GEMINI_LIVE_MODEL` starts with `gemini-live-` (non-duplex) / `gemini-4-live`, OR (`GOOGLE_CLOUD_PROJECT == ""` and `GEMINI_API_KEY != ""`) → **`gemini-api`** (defaults Live to `gemini-live-1`, requires `GEMINI_API_KEY`; if `GOOGLE_CLOUD_PROJECT` is *also* set, image calls still route to Vertex `global`).
 3. Else if `GOOGLE_CLOUD_PROJECT != ""` → **`vertex`** (both Live and Image use Vertex ADC).
-4. Else if `ALLOW_CLIENT_API_KEY=true` → falls back to **`byok`** (`gemini-4-live`, browser key required).
+4. Else if `ALLOW_CLIENT_API_KEY=true` → falls back to **`byok`** (`gemini-live-1`, browser key required).
 5. Else → server exits on startup with `invalid backend credentials`.
 
 ---

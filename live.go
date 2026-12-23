@@ -77,12 +77,24 @@ type liveBridge struct {
 	thinkingLevel   string
 }
 
-func isGemini4Live(model string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gemini-4-live")
+// isGeminiAPIOnlyLiveModel reports whether model is a Gemini Developer API
+// (v1beta) Bidi Live model that supports unified ThinkingLevel (gemini-live-1,
+// gemini-4-live). Excludes duplex-only models (Interactions API only).
+func isGeminiAPIOnlyLiveModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "models/")
+	if strings.HasPrefix(m, "gemini-live-duplex") {
+		return false
+	}
+	return strings.HasPrefix(m, "gemini-live-") || strings.HasPrefix(m, "gemini-4-live")
+}
+
+func supportsThinkingLevel(model string) bool {
+	return isGeminiAPIOnlyLiveModel(model)
 }
 
 func effectiveThinkingLevel(model, requested string) genai.ThinkingLevel {
-	if !isGemini4Live(model) {
+	if !supportsThinkingLevel(model) {
 		return ""
 	}
 	switch strings.ToUpper(strings.TrimSpace(requested)) {
@@ -104,19 +116,19 @@ func (b *liveBridge) effectiveBackend() string {
 	if b.backend != "" {
 		return b.backend
 	}
-	if isGemini4Live(b.model) {
+	if isGeminiAPIOnlyLiveModel(b.model) {
 		return backendGeminiAPI
 	}
 	return backendVertex
 }
 
 func (b *liveBridge) buildLiveConfig(voice string, decls []*genai.FunctionDeclaration) *genai.LiveConnectConfig {
-	return b.buildLiveConfigForBackend(b.effectiveBackend(), voice, decls, "")
+	return b.buildLiveConfigForBackend(b.effectiveBackend(), voice, decls, "", false)
 }
 
-func (b *liveBridge) buildLiveConfigForBackend(backend, voice string, decls []*genai.FunctionDeclaration, resumptionHandle string) *genai.LiveConnectConfig {
+func (b *liveBridge) buildLiveConfigForBackend(backend, voice string, decls []*genai.FunctionDeclaration, resumptionHandle string, googleSearch bool) *genai.LiveConnectConfig {
 	// Vertex AI v1beta1 accepts explicit LanguageCodes on AudioTranscriptionConfig;
-	// Gemini Developer API v1beta rejects languageCodes (1007) and expects {}.
+	// omit on Gemini Developer API v1beta for broad model compatibility.
 	transcriptionCfg := &genai.AudioTranscriptionConfig{LanguageCodes: []string{"en-US"}}
 	if backend == backendGeminiAPI {
 		transcriptionCfg = &genai.AudioTranscriptionConfig{}
@@ -139,8 +151,15 @@ func (b *liveBridge) buildLiveConfigForBackend(backend, voice string, decls []*g
 			Handle: resumptionHandle,
 		}
 	}
-	if len(decls) > 0 {
-		cfg.Tools = []*genai.Tool{{FunctionDeclarations: decls}}
+	if googleSearch || len(decls) > 0 {
+		tool := &genai.Tool{}
+		if googleSearch {
+			tool.GoogleSearch = &genai.GoogleSearch{}
+		}
+		if len(decls) > 0 {
+			tool.FunctionDeclarations = decls
+		}
+		cfg.Tools = []*genai.Tool{tool}
 	}
 	return cfg
 }
@@ -152,6 +171,7 @@ type setupMessage struct {
 	Voice            string     `json:"voice"`
 	Tools            []pageTool `json:"tools"`
 	SeeResults       bool       `json:"seeResults"`
+	GoogleSearch     bool       `json:"googleSearch,omitempty"`
 	APIKey           string     `json:"apiKey,omitempty"`
 	ResumptionHandle string     `json:"resumptionHandle,omitempty"`
 	SID              string     `json:"sid,omitempty"`
@@ -281,7 +301,7 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 	if backend != backendGeminiAPI {
 		resumptionHandle = ""
 	}
-	cfg := b.buildLiveConfigForBackend(backend, voice, decls, resumptionHandle)
+	cfg := b.buildLiveConfigForBackend(backend, voice, decls, resumptionHandle, setup.GoogleSearch)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -298,7 +318,7 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		)
 		resumed = false
 		resumptionFallback = true
-		cfg = b.buildLiveConfigForBackend(backend, voice, decls, "")
+		cfg = b.buildLiveConfigForBackend(backend, voice, decls, "", setup.GoogleSearch)
 		upstream, err = connector.Connect(ctx, b.model, b.location, cfg)
 	}
 	if err != nil {
@@ -333,29 +353,32 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	thinkingLvl := effectiveThinkingLevel(b.model, b.thinkingLevel)
 	tools := livebridge.NewToolRunner(livebridge.ToolRunnerConfig{
 		AllowPageRelay:   true,
 		Timeout:          toolTimeout,
 		SeeVisualResults: setup.SeeResults,
 		EmitTiming:       true,
 		CancelEventType:  "tool_cancel",
+		OmitScheduling:   livebridge.IsDeepThinking(livebridge.SessionSpec{ThinkingLevel: string(thinkingLvl)}),
 	})
 
 	_ = ws.WriteJSON(map[string]any{
-		"type":     "ready",
-		"model":    b.model,
-		"backend":  backend,
-		"authMode": b.authMode,
-		"tools":    len(decls),
-		"rejected": rejected,
-		"resumed":  resumed,
+		"type":         "ready",
+		"model":        b.model,
+		"backend":      backend,
+		"authMode":     b.authMode,
+		"tools":        len(decls),
+		"rejected":     rejected,
+		"resumed":      resumed,
+		"googleSearch": setup.GoogleSearch,
 	})
 	sessionLogger := reqLog.With(
 		"authMode", b.authMode,
 		"backend", backend,
 		"model", b.model,
 		"voice", voice,
-		"thinkingLevel", effectiveThinkingLevel(b.model, b.thinkingLevel),
+		"thinkingLevel", thinkingLvl,
 		"clientKeyProvided", clientKey != "",
 	)
 	sessionStarted = true
@@ -365,6 +388,7 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		"tools", len(decls),
 		"rejected", len(rejected),
 		"seeResults", setup.SeeResults,
+		"googleSearch", setup.GoogleSearch,
 		"resumed", resumed,
 		"resumptionFallback", resumptionFallback,
 	)

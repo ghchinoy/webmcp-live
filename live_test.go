@@ -295,6 +295,22 @@ func TestBuildLiveConfig_VertexVsGemini4V1Beta(t *testing.T) {
 	if g4Med.ThinkingConfig == nil || g4Med.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelMedium {
 		t.Errorf("gemini-4-live medium ThinkingConfig = %+v, want MEDIUM", g4Med.ThinkingConfig)
 	}
+
+	gLive1 := (&liveBridge{backend: backendGeminiAPI, model: "gemini-live-1"}).buildLiveConfig("Callirrhoe", decls)
+	if gLive1.ThinkingConfig == nil || gLive1.ThinkingConfig.ThinkingLevel != genai.ThinkingLevelMinimal {
+		t.Errorf("gemini-live-1 default ThinkingConfig = %+v, want MINIMAL", gLive1.ThinkingConfig)
+	}
+	if gLive1.SessionResumption == nil {
+		t.Error("gemini-live-1 v1beta SessionResumption = nil, want non-nil")
+	}
+	if len(gLive1.Tools) != 1 || gLive1.Tools[0].GoogleSearch != nil || len(gLive1.Tools[0].FunctionDeclarations) != 1 {
+		t.Errorf("gemini-live-1 default Tools = %+v, want only FunctionDeclarations", gLive1.Tools)
+	}
+
+	gLive1Search := (&liveBridge{backend: backendGeminiAPI, model: "gemini-live-1"}).buildLiveConfigForBackend(backendGeminiAPI, "Callirrhoe", decls, "", true)
+	if len(gLive1Search.Tools) != 1 || gLive1Search.Tools[0].GoogleSearch == nil || len(gLive1Search.Tools[0].FunctionDeclarations) != 1 {
+		t.Errorf("gemini-live-1 googleSearch Tools = %+v, want GoogleSearch + FunctionDeclarations", gLive1Search.Tools)
+	}
 }
 
 func TestBridge_BYOKSetupAPIKeyAndPolicyEnforcement(t *testing.T) {
@@ -704,15 +720,54 @@ func TestBuildLiveConfigForBackend_ResumptionHandle(t *testing.T) {
 	decls, _ := toolDeclarations([]pageTool{cropTool()})
 	const handle = "handles/resumption-token-abc"
 
-	g4 := (&liveBridge{backend: backendGeminiAPI, model: "gemini-4-live"}).buildLiveConfigForBackend(backendGeminiAPI, "Fola", decls, handle)
+	g4 := (&liveBridge{backend: backendGeminiAPI, model: "gemini-live-1"}).buildLiveConfigForBackend(backendGeminiAPI, "Fola", decls, handle, false)
 	if g4.SessionResumption == nil || g4.SessionResumption.Handle != handle {
 		t.Fatalf("gemini-api SessionResumption = %+v, want Handle=%q", g4.SessionResumption, handle)
 	}
 
-	vertex := (&liveBridge{backend: backendVertex, model: "gemini-3.8-live"}).buildLiveConfigForBackend(backendVertex, "Puck", decls, handle)
+	vertex := (&liveBridge{backend: backendVertex, model: "gemini-3.8-live"}).buildLiveConfigForBackend(backendVertex, "Puck", decls, handle, false)
 	if vertex.SessionResumption != nil {
 		t.Fatalf("vertex SessionResumption = %+v, want nil even when handle is passed", vertex.SessionResumption)
 	}
+}
+
+func TestBridge_SetupGoogleSearchOptIn(t *testing.T) {
+	fs := newFakeSession()
+	cfgCh := make(chan *genai.LiveConnectConfig, 1)
+	bridge := &liveBridge{
+		connector: &fakeConnector{session: fs, configs: cfgCh},
+		backend:   backendGeminiAPI,
+		model:     "gemini-live-1",
+		location:  "us-central1",
+	}
+	done := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		bridge.handle(w, r)
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	if err := ws.WriteJSON(setupMessage{Tools: []pageTool{cropTool()}, GoogleSearch: true}); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var ready map[string]any
+	if err := ws.ReadJSON(&ready); err != nil {
+		t.Fatalf("read ready: %v", err)
+	}
+	if ready["type"] != "ready" || ready["googleSearch"] != true {
+		t.Fatalf("ready = %+v, want type=ready googleSearch=true", ready)
+	}
+	cfg := <-cfgCh
+	if len(cfg.Tools) != 1 || cfg.Tools[0].GoogleSearch == nil || len(cfg.Tools[0].FunctionDeclarations) != 1 {
+		t.Errorf("upstream cfg.Tools = %+v, want GoogleSearch + 1 FunctionDeclaration", cfg.Tools)
+	}
+	_ = ws.Close()
+	<-done
 }
 
 func TestBridge_SessionResumption_GeminiAPISuccessSkipsGreeting(t *testing.T) {

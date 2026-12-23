@@ -64,25 +64,38 @@ func aspectRatiosFor(quality string) map[string]bool {
 // imageGenerator is the model call, swappable in tests.
 type imageGenerator func(ctx context.Context, model string, parts []*genai.Part, aspectRatio string) (*genai.Blob, error)
 
+type imageGenerateOptions struct {
+	AspectRatio      string
+	GroundWithSearch bool
+}
+
+type imageGenerateResult struct {
+	Blob            *genai.Blob
+	Grounded        bool
+	GroundingChunks int
+}
+
 type imageService struct {
-	clients        *livebridge.ClientPool
-	authMode       string
-	allowClientKey bool
-	serverAPIKey   string
-	location       string
-	model          string         // quality "fast" (default)
-	highModel      string         // quality "high"; empty: fall back to model
-	generate       imageGenerator // nil: call Gemini Image
-	generateForKey func(ctx context.Context, apiKey, model string, parts []*genai.Part, aspectRatio string) (*genai.Blob, error)
+	clients          *livebridge.ClientPool
+	authMode         string
+	allowClientKey   bool
+	serverAPIKey     string
+	location         string
+	model            string         // quality "fast" (default)
+	highModel        string         // quality "high"; empty: fall back to model
+	generate         imageGenerator // nil: call Gemini Image
+	generateForKey   func(ctx context.Context, apiKey, model string, parts []*genai.Part, aspectRatio string) (*genai.Blob, error)
+	generateWithOpts func(ctx context.Context, apiKey, model string, parts []*genai.Part, opts imageGenerateOptions) (imageGenerateResult, error)
 }
 
 type imageRequest struct {
-	Prompt      string   `json:"prompt"`
-	Instruction string   `json:"instruction"`
-	Image       string   `json:"image"`  // data URL (edit target)
-	Images      []string `json:"images"` // optional reference image data URLs (style/subject references)
-	AspectRatio string   `json:"aspect_ratio"`
-	Quality     string   `json:"quality"` // "fast" (default) or "high"
+	Prompt           string   `json:"prompt"`
+	Instruction      string   `json:"instruction"`
+	Image            string   `json:"image"`  // data URL (edit target)
+	Images           []string `json:"images"` // optional reference image data URLs (style/subject references)
+	AspectRatio      string   `json:"aspect_ratio"`
+	Quality          string   `json:"quality"` // "fast" (default) or "high"
+	GroundWithSearch bool     `json:"ground_with_search,omitempty"`
 }
 
 // modelFor maps a validated quality tier to the configured model.
@@ -99,6 +112,7 @@ type imageResponse struct {
 	Model    string `json:"model"`
 	Quality  string `json:"quality"`
 	Millis   int64  `json:"millis"`
+	Grounded bool   `json:"grounded,omitempty"`
 }
 
 func (s *imageService) handleGenerate(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +215,7 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 		http.Error(w, "client API keys are disabled on this server", http.StatusForbidden)
 		return
 	}
-	if clientKey == "" && s.generate == nil && s.clients == nil {
+	if clientKey == "" && s.generate == nil && s.generateWithOpts == nil && s.clients == nil {
 		reqLog.Warn("missing API key for image request", "event", "missing_api_key", "authMode", s.authMode)
 		http.Error(w, "Gemini API key required: enter your key in API key settings", http.StatusUnauthorized)
 		return
@@ -211,27 +225,31 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 	ctx, cancel := context.WithTimeout(r.Context(), imageCallTimeout)
 	defer cancel()
 	start := time.Now()
+	opts := imageGenerateOptions{
+		AspectRatio:      req.AspectRatio,
+		GroundWithSearch: req.GroundWithSearch,
+	}
 
 	var (
-		blob *genai.Blob
-		err  error
+		res imageGenerateResult
+		err error
 	)
-	if clientKey != "" {
+	if s.generateWithOpts != nil {
+		res, err = s.generateWithOpts(ctx, clientKey, model, parts, opts)
+	} else if clientKey != "" {
 		if s.generateForKey != nil {
-			blob, err = s.generateForKey(ctx, clientKey, model, parts, req.AspectRatio)
+			res.Blob, err = s.generateForKey(ctx, clientKey, model, parts, req.AspectRatio)
 		} else {
-			blob, err = s.callModelWithPool(ctx, livebridge.NewGeminiAPIClientPool(clientKey, ""), model, parts, req.AspectRatio)
+			res, err = s.callModelWithPool(ctx, livebridge.NewGeminiAPIClientPool(clientKey, ""), model, parts, opts)
 		}
+	} else if s.generate != nil {
+		res.Blob, err = s.generate(ctx, model, parts, req.AspectRatio)
 	} else {
-		gen := s.generate
-		if gen == nil {
-			gen = s.callModel
-		}
-		blob, err = gen(ctx, model, parts, req.AspectRatio)
+		res, err = s.callModelWithPool(ctx, s.clients, model, parts, opts)
 	}
 	if err != nil {
 		safeErr := redactSecret(err.Error(), clientKey, s.serverAPIKey)
-		reqLog.Warn("image call failed", "event", "image_call_failed", "model", model, "clientKeyProvided", clientKey != "", "err", safeErr)
+		reqLog.Warn("image call failed", "event", "image_call_failed", "model", model, "clientKeyProvided", clientKey != "", "searchRequested", req.GroundWithSearch, "err", safeErr)
 		if isInvalidAPIKeyError(err) {
 			http.Error(w, "Invalid or expired Gemini API key. Update your key in API key settings.", http.StatusUnauthorized)
 			return
@@ -240,41 +258,77 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 		return
 	}
 	millis := time.Since(start).Milliseconds()
-	reqLog.Info("image generated", "event", "image_generated", "model", model, "quality", req.Quality, "bytes", len(blob.Data), "millis", millis, "clientKeyProvided", clientKey != "")
+	reqLog.Info("image generated",
+		"event", "image_generated",
+		"model", model,
+		"quality", req.Quality,
+		"bytes", len(res.Blob.Data),
+		"millis", millis,
+		"clientKeyProvided", clientKey != "",
+		"searchRequested", req.GroundWithSearch,
+		"grounded", res.Grounded,
+		"groundingChunks", res.GroundingChunks,
+	)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(imageResponse{
-		MIMEType: blob.MIMEType,
-		Data:     base64.StdEncoding.EncodeToString(blob.Data),
+		MIMEType: res.Blob.MIMEType,
+		Data:     base64.StdEncoding.EncodeToString(res.Blob.Data),
 		Model:    model,
 		Quality:  req.Quality,
 		Millis:   millis,
+		Grounded: res.Grounded,
 	})
 }
 
-func (s *imageService) callModel(ctx context.Context, model string, parts []*genai.Part, aspectRatio string) (*genai.Blob, error) {
-	return s.callModelWithPool(ctx, s.clients, model, parts, aspectRatio)
+func buildImageGenerateConfig(opts imageGenerateOptions) *genai.GenerateContentConfig {
+	cfg := &genai.GenerateContentConfig{}
+	if opts.AspectRatio != "" {
+		cfg.ImageConfig = &genai.ImageConfig{AspectRatio: opts.AspectRatio}
+	}
+	if opts.GroundWithSearch {
+		// Combine WebSearch and ImageSearch so both Nano Banana 2.1 and 3 ground
+		// prompts with live text and visual references.
+		cfg.Tools = []*genai.Tool{{
+			GoogleSearch: &genai.GoogleSearch{
+				SearchTypes: &genai.SearchTypes{
+					WebSearch:   &genai.WebSearch{},
+					ImageSearch: &genai.ImageSearch{},
+				},
+			},
+		}}
+	}
+	return cfg
 }
 
-func (s *imageService) callModelWithPool(ctx context.Context, pool *livebridge.ClientPool, model string, parts []*genai.Part, aspectRatio string) (*genai.Blob, error) {
+func (s *imageService) callModelWithPool(ctx context.Context, pool *livebridge.ClientPool, model string, parts []*genai.Part, opts imageGenerateOptions) (imageGenerateResult, error) {
 	if pool == nil {
-		return nil, errors.New("no image backend configured")
+		return imageGenerateResult{}, errors.New("no image backend configured")
 	}
 	client, err := pool.ClientFor(s.location)
 	if err != nil {
-		return nil, err
+		return imageGenerateResult{}, err
 	}
-	cfg := &genai.GenerateContentConfig{}
-	if aspectRatio != "" {
-		cfg.ImageConfig = &genai.ImageConfig{AspectRatio: aspectRatio}
-	}
+	cfg := buildImageGenerateConfig(opts)
 	resp, err := client.Models.GenerateContent(ctx, model, []*genai.Content{{Role: "user", Parts: parts}}, cfg)
 	if err != nil {
-		return nil, err
+		return imageGenerateResult{}, err
 	}
-	if blob := firstInlineImage(resp); blob != nil {
-		return blob, nil
+	blob := firstInlineImage(resp)
+	if blob == nil {
+		return imageGenerateResult{}, fmt.Errorf("model returned no image (text: %q)", truncate(resp.Text(), 200))
 	}
-	return nil, fmt.Errorf("model returned no image (text: %q)", truncate(resp.Text(), 200))
+	var grounded bool
+	var chunks int
+	if len(resp.Candidates) > 0 && resp.Candidates[0].GroundingMetadata != nil {
+		gm := resp.Candidates[0].GroundingMetadata
+		chunks = len(gm.GroundingChunks)
+		grounded = chunks > 0 || len(gm.WebSearchQueries) > 0 || len(gm.ImageSearchQueries) > 0
+	}
+	return imageGenerateResult{
+		Blob:            blob,
+		Grounded:        grounded,
+		GroundingChunks: chunks,
+	}, nil
 }
 
 func redactSecret(msg string, secrets ...string) string {

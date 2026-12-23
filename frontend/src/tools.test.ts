@@ -1046,9 +1046,41 @@ describe('WebMCP tool schema hygiene', () => {
     await runAndCheck('describe_board', {});
     await runAndCheck('select_asset', { asset_id: uploadedIds[0] });
 
-    // AI generation and edit.
+    // AI generation and edit (including grounded search result parity).
     await runAndCheck('generate_image', { prompt: 'a sunset' });
     await runAndCheck('edit_image', { instruction: 'add clouds' });
+    const bodies: Record<string, unknown>[] = [];
+    const groundedFetch = (async (
+      _url: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      bodies.push(
+        JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+      );
+      return new Response(
+        JSON.stringify({
+          mime_type: 'image/png',
+          data: b64,
+          model: 'gemini-nano-banana-2.1',
+          millis: 42,
+          grounded: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+    const groundedOut = await runAndCheck(
+      'generate_image',
+      { prompt: 'Sagrada Familia' },
+      { fetch: groundedFetch, groundImageSearch: () => true },
+    );
+    expect(bodies[0].ground_with_search).toBe(true);
+    expect(groundedOut.grounded).toBe(true);
+    await runAndCheck(
+      'edit_image',
+      { instruction: 'match sunset', ground_with_search: false },
+      { fetch: groundedFetch, groundImageSearch: () => true },
+    );
+    expect(bodies[1].ground_with_search).toBeUndefined();
 
     // Local canvas and FFmpeg transforms.
     await runAndCheck('add_text', { text: 'Hello' });

@@ -114,6 +114,16 @@ func TestResolveLiveBackend(t *testing.T) {
 			want: backendVertex,
 		},
 		{
+			name: "gemini_live_1_auto_selects_gemini_api",
+			cfg:  config{projectID: "p", apiKey: "k", liveModel: "gemini-live-1"},
+			want: backendGeminiAPI,
+		},
+		{
+			name:    "gemini_live_1_without_api_key_fails",
+			cfg:     config{projectID: "p", liveModel: "gemini-live-1"},
+			wantErr: true,
+		},
+		{
 			name: "gemini_4_auto_selects_gemini_api",
 			cfg:  config{projectID: "p", apiKey: "k", liveModel: "gemini-4-live"},
 			want: backendGeminiAPI,
@@ -165,12 +175,12 @@ func TestResolveAuthMode(t *testing.T) {
 		wantErr       bool
 	}{
 		{
-			name:          "explicit_byok_defaults_to_gemini_4_live",
+			name:          "explicit_byok_defaults_to_gemini_live_1",
 			cfg:           config{authMode: "byok", liveModel: "gemini-3.8-live"},
 			wantMode:      authModeBYOK,
 			wantBackend:   backendGeminiAPI,
 			wantAllowKey:  true,
-			wantLiveModel: "gemini-4-live",
+			wantLiveModel: "gemini-live-1",
 		},
 		{
 			name:          "explicit_byok_respects_explicit_live_model",
@@ -194,8 +204,16 @@ func TestResolveAuthMode(t *testing.T) {
 			wantLiveModel: "gemini-3.8-live",
 		},
 		{
-			name:          "explicit_gemini_api_with_server_key",
-			cfg:           config{authMode: "gemini-api", apiKey: "k", liveModel: "gemini-4-live"},
+			name:          "explicit_gemini_api_defaults_to_gemini_live_1",
+			cfg:           config{authMode: "gemini-api", apiKey: "k", liveModel: "gemini-3.8-live"},
+			wantMode:      authModeGeminiAPI,
+			wantBackend:   backendGeminiAPI,
+			wantAllowKey:  false,
+			wantLiveModel: "gemini-live-1",
+		},
+		{
+			name:          "explicit_gemini_api_respects_explicit_live_model",
+			cfg:           config{authMode: "gemini-api", apiKey: "k", liveModel: "gemini-4-live", liveModelExplicit: true},
 			wantMode:      authModeGeminiAPI,
 			wantBackend:   backendGeminiAPI,
 			wantAllowKey:  false,
@@ -207,7 +225,7 @@ func TestResolveAuthMode(t *testing.T) {
 			wantMode:      authModeBYOK,
 			wantBackend:   backendGeminiAPI,
 			wantAllowKey:  true,
-			wantLiveModel: "gemini-4-live",
+			wantLiveModel: "gemini-live-1",
 		},
 		{
 			name:    "unknown_mode_fails",
@@ -239,12 +257,12 @@ func TestAPIConfigAndImageBYOKPolicy(t *testing.T) {
 		cfg := config{
 			authMode:          authModeBYOK,
 			allowClientAPIKey: true,
-			liveModel:         "gemini-4-live",
+			liveModel:         "gemini-live-1",
 			imageModel:        "gemini-nano-banana-2.1",
 			imageModelHigh:    "gemini-nano-banana-3",
 			distDir:           t.TempDir(),
 		}
-		h := newMux(cfg, &imageService{authMode: authModeBYOK, allowClientKey: true}, &liveBridge{authMode: authModeBYOK, allowClientKey: true, backend: backendGeminiAPI, model: "gemini-4-live"})
+		h := newMux(cfg, &imageService{authMode: authModeBYOK, allowClientKey: true}, &liveBridge{authMode: authModeBYOK, allowClientKey: true, backend: backendGeminiAPI, model: "gemini-live-1"})
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/config", nil))
 		if w.Code != http.StatusOK {
@@ -257,7 +275,7 @@ func TestAPIConfigAndImageBYOKPolicy(t *testing.T) {
 		if err := json.NewDecoder(w.Body).Decode(&out); err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		if out.AuthMode != authModeBYOK || !out.RequiresClientKey || !out.AllowClientKey || out.LiveModel != "gemini-4-live" || out.LiveVoice != "Callirrhoe" {
+		if out.AuthMode != authModeBYOK || !out.RequiresClientKey || !out.AllowClientKey || out.LiveModel != "gemini-live-1" || out.LiveVoice != "Callirrhoe" {
 			t.Errorf("/api/config = %+v", out)
 		}
 	})
@@ -1366,4 +1384,61 @@ func TestImage401InvalidAPIKey(t *testing.T) {
 	if strings.Contains(w.Body.String(), "API_KEY_INVALID") || strings.Contains(w.Body.String(), "AIza-revoked-key") {
 		t.Errorf("body leaked raw upstream detail or secret: %q", w.Body.String())
 	}
+}
+
+func TestImageSearchGrounding(t *testing.T) {
+	t.Run("buildImageGenerateConfig_default_has_no_tools", func(t *testing.T) {
+		cfg := buildImageGenerateConfig(imageGenerateOptions{AspectRatio: "16:9"})
+		if cfg.ImageConfig == nil || cfg.ImageConfig.AspectRatio != "16:9" {
+			t.Fatalf("ImageConfig = %+v, want 16:9", cfg.ImageConfig)
+		}
+		if len(cfg.Tools) != 0 {
+			t.Errorf("Tools = %+v, want empty when GroundWithSearch is false", cfg.Tools)
+		}
+	})
+
+	t.Run("buildImageGenerateConfig_ground_with_search_enables_web_and_image_search", func(t *testing.T) {
+		cfg := buildImageGenerateConfig(imageGenerateOptions{AspectRatio: "1:1", GroundWithSearch: true})
+		if len(cfg.Tools) != 1 || cfg.Tools[0].GoogleSearch == nil || cfg.Tools[0].GoogleSearch.SearchTypes == nil {
+			t.Fatalf("Tools = %+v, want GoogleSearch with SearchTypes", cfg.Tools)
+		}
+		st := cfg.Tools[0].GoogleSearch.SearchTypes
+		if st.WebSearch == nil || st.ImageSearch == nil {
+			t.Errorf("SearchTypes = %+v, want both WebSearch and ImageSearch enabled", st)
+		}
+	})
+
+	t.Run("http_generate_forwards_ground_with_search_and_returns_grounded_flag", func(t *testing.T) {
+		var gotOpts imageGenerateOptions
+		svc := &imageService{
+			authMode:       authModeBYOK,
+			allowClientKey: true,
+			model:          "gemini-nano-banana-2.1",
+			generateWithOpts: func(_ context.Context, _, _ string, _ []*genai.Part, opts imageGenerateOptions) (imageGenerateResult, error) {
+				gotOpts = opts
+				return imageGenerateResult{
+					Blob:            &genai.Blob{MIMEType: "image/png", Data: []byte("fake-png")},
+					Grounded:        opts.GroundWithSearch,
+					GroundingChunks: 3,
+				}, nil
+			},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"Sagrada Familia","ground_with_search":true}`))
+		req.Header.Set("X-Gemini-Api-Key", "AIza-test")
+		w := httptest.NewRecorder()
+		svc.handleGenerate(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d (%s)", w.Code, w.Body.String())
+		}
+		if !gotOpts.GroundWithSearch {
+			t.Error("GroundWithSearch = false, want true")
+		}
+		var out imageResponse
+		if err := json.NewDecoder(w.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if !out.Grounded {
+			t.Errorf("response grounded = false, want true")
+		}
+	})
 }

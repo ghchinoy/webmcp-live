@@ -62,7 +62,7 @@ Cloud Run: webmcp-live-byok (1 vCPU, 512 MiB, min=0, max=3, concurrency=40, time
 | `--service NAME` | `SERVICE_NAME` | `webmcp-live` | `webmcp-live` | Target Cloud Run service name |
 | `--auth-mode MODE` | `WEBMCP_AUTH_MODE` | `byok` | `byok` (pass `vertex` for Vertex AI) | `byok` (default), `vertex`, or `gemini-api` |
 | `--public` | — | *(enabled)* | *(disabled)* | Hard-gated to `--auth-mode byok` |
-| `--live-model MODEL` | `GEMINI_LIVE_MODEL` | `gemini-4-live` | `gemini-3.8-live` | Developer API `v1beta` vs. Vertex `v1beta1` |
+| `--live-model MODEL` | `GEMINI_LIVE_MODEL` | `gemini-live-1` | `gemini-3.8-live` | Developer API `v1beta` vs. Vertex `v1beta1` |
 | `--cpu N` | `CLOUD_RUN_CPU` | `1` | `2` | Pure Go proxy runs no local `ffmpeg` or AI |
 | `--memory SIZE` | `CLOUD_RUN_MEMORY` | `512Mi` | `2G` | Sufficient for 40 concurrent proxies |
 | `--timeout SECONDS` | `CLOUD_RUN_TIMEOUT` | `720` | `3600` | Matches 10-min `livebridge` `SessionCap` + margin |
@@ -76,7 +76,7 @@ Cloud Run: webmcp-live-byok (1 vCPU, 512 MiB, min=0, max=3, concurrency=40, time
 ### Runtime Environment Variables (Container)
 - `WEBMCP_AUTH_MODE`: `byok` | `vertex` | `gemini-api`
 - `CLOUD_TRACE_PROJECT`: Used strictly to format `logging.googleapis.com/trace` for Cloud Logging correlation; never enables Vertex AI.
-- `GEMINI_LIVE_MODEL`, `GEMINI_LIVE_VOICE` (default `Callirrhoe`), `GEMINI_LIVE_THINKING_LEVEL` (default `MINIMAL` on `gemini-4-live`)
+- `GEMINI_LIVE_MODEL`, `GEMINI_LIVE_VOICE` (default `Callirrhoe`), `GEMINI_LIVE_THINKING_LEVEL` (default `MINIMAL` on `gemini-live-1` / `gemini-4-live`)
 - `GEMINI_IMAGE_MODEL` (`gemini-nano-banana-2.1`), `GEMINI_IMAGE_MODEL_HIGH` (`gemini-nano-banana-3`)
 - `WEBMCP_OT_TOKEN`: Comma- or space-separated WebMCP Origin Trial tokens (emitted as individual `Origin-Trial` headers).
 - `ALLOWED_ORIGINS`: Optional comma-separated `scheme://host[:port]` allowlist.

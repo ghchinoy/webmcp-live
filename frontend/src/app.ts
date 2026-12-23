@@ -167,6 +167,8 @@ const VOICE_OPTIONS: readonly { name: string; tone: string }[] = [
 
 interface Settings {
   seeResults: boolean;
+  googleSearch: boolean;
+  imageSearchGrounding: boolean;
   policy: ToolChangePolicy;
   voice: string;
   voiceExplicit?: boolean;
@@ -176,6 +178,8 @@ interface Settings {
 function loadSettings(): Settings {
   const d: Settings = {
     seeResults: true,
+    googleSearch: false,
+    imageSearchGrounding: false,
     policy: 'superset',
     voice: '',
     disabledGroups: [],
@@ -243,6 +247,7 @@ export class WebmcpLab extends LitElement {
   @state() private showApiKeyPanel = false;
   @state() private revealApiKey = false;
   @state() private apiKeyNotice = '';
+  @state() private listedToolsCount: number | null = null;
 
   readonly board = new Board();
   readonly keyStore = new ApiKeyStore();
@@ -256,9 +261,11 @@ export class WebmcpLab extends LitElement {
       () => (this.serverConfig?.allowClientKey ? this.savedApiKey : ''),
     ),
     pickFiles: (prompt, sig) => this.pickFiles(prompt, sig),
+    groundImageSearch: () => this.settings.imageSearchGrounding,
   }));
   readonly live = new LiveClient(this.host, this.board, realAudio(), {
     seeResults: this.settings.seeResults,
+    googleSearch: this.settings.googleSearch,
     policy: this.settings.policy,
     voice: this.settings.voice,
     getApiKey: () =>
@@ -1045,6 +1052,38 @@ export class WebmcpLab extends LitElement {
                 this.save({ seeResults: on });
                 live.setSeeResults(on);
               }} /> Let the agent see results (attach the result image to the tool response)</label>
+              <fieldset>
+                <legend>Search grounding (opt-in)</legend>
+                <label>
+                  <input
+                    type="checkbox"
+                    .checked=${this.settings.googleSearch}
+                    @change=${(e: Event) => {
+                      const on = (e.target as HTMLInputElement).checked;
+                      this.save({ googleSearch: on });
+                      live.options.googleSearch = on;
+                    }}
+                  />
+                  Google Search for Live voice
+                </label>
+                <span class="setting-note">
+                  Lets the voice assistant look up current facts via Google Search (applies on the next voice session; uses Search quota).
+                </span>
+                <label>
+                  <input
+                    type="checkbox"
+                    .checked=${this.settings.imageSearchGrounding}
+                    @change=${(e: Event) => {
+                      const on = (e.target as HTMLInputElement).checked;
+                      this.save({ imageSearchGrounding: on });
+                    }}
+                  />
+                  Web &amp; Image Search for image generation &amp; edits
+                </label>
+                <span class="setting-note">
+                  Lets Nano Banana fetch real-world web and visual references (adds ~5–10 s and uses Search quota).
+                </span>
+              </fieldset>
               <label class="setting-row">
                 <span>Voice</span>
                 <select
@@ -1169,10 +1208,16 @@ export class WebmcpLab extends LitElement {
         <dd>${this.host.mode === 'webmcp' ? `${this.host.externalCalls}` : 'n/a (in-app registry)'}</dd>
         <dt>ffmpeg.wasm</dt>
         <dd>${this.ffmpeg.firstLoadMs === null ? 'not loaded yet' : `loaded in ${this.ffmpeg.firstLoadMs} ms`}${this.ffmpeg.restarts ? `, restarted ${this.ffmpeg.restarts}×` : ''}</dd>
+        <dt>Listed tools</dt>
+        <dd>${this.listedToolsCount === null ? 'not listed yet' : `${this.listedToolsCount} registered`}</dd>
         <dt>Last session</dt>
         <dd>${this.live.declared} declared to Live${this.live.rejected.length ? html`, refused: ${this.live.rejected.join('; ')}` : nothing}</dd>
       </dl>
-      <button @click=${() => void this.host.list().then(() => this.tick++)}>Re-list tools</button>
+      <button @click=${() =>
+        void this.host.list().then((ts) => {
+          this.listedToolsCount = ts.length;
+          this.tick++;
+        })}>Re-list tools</button>
     </details>`;
   }
 

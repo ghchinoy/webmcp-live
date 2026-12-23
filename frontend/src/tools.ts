@@ -50,6 +50,8 @@ export interface ToolContext {
   signal: AbortSignal;
   fetch: typeof fetch;
   pickFiles?: (prompt?: string, signal?: AbortSignal) => Promise<File[]>;
+  /** Default Web & Image Search grounding toggle from Experiment settings. */
+  groundImageSearch?: () => boolean;
 }
 
 export interface ToolDef {
@@ -278,6 +280,11 @@ const AI_IMAGE_OUTPUT = createdAssetOutput(
       type: 'string',
       description: 'Backend image model identifier that produced the image.',
     },
+    grounded: {
+      type: 'boolean',
+      description:
+        'True when Google Web & Image Search grounding was used to inform the generated image.',
+    },
   },
   ['prompt', 'quality', 'model_ms', 'model'],
 );
@@ -386,7 +393,7 @@ async function callImageApi(
   ctx: ToolContext,
   path: string,
   body: Record<string, unknown>,
-): Promise<{ blob: Blob; model: string; millis: number }> {
+): Promise<{ blob: Blob; model: string; millis: number; grounded: boolean }> {
   const res = await ctx.fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -402,11 +409,13 @@ async function callImageApi(
     data: string;
     model: string;
     millis: number;
+    grounded?: boolean;
   };
   return {
     blob: base64ToBlob(data.data, data.mime_type),
     model: data.model,
     millis: data.millis,
+    grounded: Boolean(data.grounded),
   };
 }
 
@@ -429,6 +438,11 @@ const QUALITY_SCHEMA = {
   enum: ['fast', 'high'],
   description:
     'Quality tier: "fast" (default) for quick drafts; "high" for maximum detail and extended aspect ratios (takes longer).',
+};
+const GROUND_WITH_SEARCH_SCHEMA = {
+  type: 'boolean',
+  description:
+    'Optional: enable Google Web & Image Search grounding for real-world landmarks, products, or current events (takes longer and uses Search quota). Defaults to the Experiment settings toggle.',
 };
 
 /** The supported aspect ratio closest to an image's shape (for redoing it). */
@@ -793,6 +807,7 @@ export const TOOLS: ToolDef[] = [
           description: `Output aspect ratio (default 1:1). ${HIGH_ONLY.join(', ')} require quality "high".`,
         },
         quality: QUALITY_SCHEMA,
+        ground_with_search: GROUND_WITH_SEARCH_SCHEMA,
       },
       ['prompt'],
     ),
@@ -802,11 +817,16 @@ export const TOOLS: ToolDef[] = [
       const prompt = text(args.prompt, 'prompt', 4000);
       const refs = referenceAssets(ctx, args, 4);
       const { quality, aspect } = qualityAndAspect(args, '1:1');
+      const ground =
+        typeof args.ground_with_search === 'boolean'
+          ? args.ground_with_search
+          : Boolean(ctx.groundImageSearch?.());
       const body: Record<string, unknown> = {
         prompt,
         aspect_ratio: aspect,
         quality,
       };
+      if (ground) body.ground_with_search = true;
       if (refs.length) {
         body.images = await Promise.all(refs.map((a) => blobToDataURL(a.blob)));
       }
@@ -821,7 +841,12 @@ export const TOOLS: ToolDef[] = [
         model: r.model,
         quality,
       });
-      return created(asset, { model_ms: r.millis, quality, model: r.model });
+      return created(asset, {
+        model_ms: r.millis,
+        quality,
+        model: r.model,
+        ...(r.grounded ? { grounded: true } : {}),
+      });
     },
   },
   {
@@ -850,6 +875,7 @@ export const TOOLS: ToolDef[] = [
           description: `Optional target aspect ratio. ${HIGH_ONLY.join(', ')} require quality "high".`,
         },
         quality: QUALITY_SCHEMA,
+        ground_with_search: GROUND_WITH_SEARCH_SCHEMA,
       },
       ['instruction'],
     ),
@@ -860,11 +886,16 @@ export const TOOLS: ToolDef[] = [
       const refs = referenceAssets(ctx, args, 3);
       const instruction = text(args.instruction, 'instruction', 4000);
       const { quality, aspect } = qualityAndAspect(args);
+      const ground =
+        typeof args.ground_with_search === 'boolean'
+          ? args.ground_with_search
+          : Boolean(ctx.groundImageSearch?.());
       const body: Record<string, unknown> = {
         instruction,
         image: await blobToDataURL(src.blob),
         quality,
       };
+      if (ground) body.ground_with_search = true;
       if (refs.length) {
         body.images = await Promise.all(refs.map((a) => blobToDataURL(a.blob)));
       }
@@ -880,7 +911,12 @@ export const TOOLS: ToolDef[] = [
         model: r.model,
         quality,
       });
-      return created(asset, { model_ms: r.millis, quality, model: r.model });
+      return created(asset, {
+        model_ms: r.millis,
+        quality,
+        model: r.model,
+        ...(r.grounded ? { grounded: true } : {}),
+      });
     },
   },
   {

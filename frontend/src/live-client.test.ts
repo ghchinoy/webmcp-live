@@ -613,4 +613,17 @@ describe('LiveClient', () => {
     expect(live.error).not.toContain('1006');
     board.close();
   });
+
+  it('omits googleSearch by default and sends googleSearch: true when opted in', async () => {
+    const { live, sockets, board } = await setup([]);
+    expect(sockets[0].sent[0].googleSearch).toBeUndefined();
+    live.stop();
+
+    live.options.googleSearch = true;
+    await live.start();
+    sockets[1].open();
+    expect(sockets[1].sent[0].googleSearch).toBe(true);
+    live.stop();
+    board.close();
+  });
 });

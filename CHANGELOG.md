@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-In Search Grounding in Experiment Settings (`live.go`, `images.go`, `frontend/src/app.ts`, `frontend/src/live-client.ts`, `frontend/src/tools.ts`):**
+  - Added an opt-in **Google Search for Live voice** toggle (off by default to preserve BYOK quota/latency) wiring `setup.googleSearch` to `&genai.GoogleSearch{}` alongside the 17 WebMCP `FunctionDeclarations`.
+  - Added an opt-in **Web & Image Search for image generation & edits** toggle (off by default) and optional `ground_with_search` boolean on `generate_image` / `edit_image`, wiring `SearchTypes{WebSearch, ImageSearch}` on Nano Banana 2.1 / 3 and surfacing `grounded: true` in tool responses and privacy-safe `image_generated` logs.
+- **Diagnostics Listed Tool Count (`frontend/src/app.ts`):**
+  - Added a `Listed tools` row in **WebMCP diagnostics** updated on **Re-list tools**.
+
+### Changed
+
+- **`livebridge` `v0.11.0` & `gemini-live-1` Default (`go.mod`, `frontend/package.json`, `main.go`, `live.go`, `scripts/deploy.sh`):**
+  - Upgraded `github.com/ghchinoy/livebridge` and `@ghchinoy/livebridge` from `v0.9.0` to `v0.11.0`.
+  - Switched the default Gemini Developer API / BYOK Live model from `gemini-4-live` to `livebridge.DefaultGeminiAPIModel` (`gemini-live-1`), broadened thinking-level support (`MINIMAL` default + `OmitScheduling` on deep thinking) across `gemini-live-*` and `gemini-4-live`, and updated deployment defaults and docs.
+
 ## [0.1.3] - 2026-12-23
 
 ### Added

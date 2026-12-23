@@ -115,7 +115,7 @@ This app is a voice image studio powered by [`@ghchinoy/livebridge`](https://git
 The page registers its 17 tools (board, image model, ffmpeg edits) on load.
 When you start a voice session, the page reads the tool list and sends it to a
 small Go bridge. The bridge declares the tools to **Gemini Live**
-(`gemini-4-live` on Gemini Developer API `v1beta` in BYOK / API-key mode, or
+(`gemini-live-1` on Gemini Developer API `v1beta` in BYOK / API-key mode, or
 `gemini-3.8-live` on Vertex AI `v1beta1`, audio) as function declarations.
 Each Live `toolCall` comes back to the page, runs, and the JSON result goes
 back as a `FunctionResponse`.
@@ -223,7 +223,7 @@ closes. **Gemini Live can't change its tool list after setup**, so a WebMCP
   that has since gone away returns `{error: "… turned off …"}`. The
   conversation survives.
 - **Reconnect:** restart Live with the new list. On **Gemini Developer API
-  `v1beta`** (`gemini-4-live` / BYOK), `LiveClient` passes the stored native
+  `v1beta`** (`gemini-live-1` / `gemini-4-live` / BYOK), `LiveClient` passes the stored native
   `session_resumption_update` handle so conversation state is preserved without
   replaying the greeting (and proactively reconnects on upstream `go_away`
   notices, deferring until in-flight tool calls finish). On **Vertex AI

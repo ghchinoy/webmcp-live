@@ -73,7 +73,7 @@ func loadConfig() (config, error) {
 	rawLiveModel := strings.TrimSpace(os.Getenv("GEMINI_LIVE_MODEL"))
 	liveModel := rawLiveModel
 	if liveModel == "" {
-		liveModel = "gemini-3.8-live"
+		liveModel = livebridge.DefaultVertexAIModel
 	}
 	return config{
 		authMode:          strings.ToLower(strings.TrimSpace(os.Getenv("WEBMCP_AUTH_MODE"))),
@@ -141,13 +141,13 @@ type resolvedAuth struct {
 func resolveAuthMode(cfg config) (resolvedAuth, error) {
 	liveModel := cfg.liveModel
 	if liveModel == "" {
-		liveModel = "gemini-3.8-live"
+		liveModel = livebridge.DefaultVertexAIModel
 	}
 	mode := strings.ToLower(strings.TrimSpace(cfg.authMode))
 	switch mode {
 	case authModeBYOK:
 		if !cfg.liveModelExplicit {
-			liveModel = "gemini-4-live"
+			liveModel = livebridge.DefaultGeminiAPIModel
 		}
 		return resolvedAuth{
 			authMode:       authModeBYOK,
@@ -158,6 +158,9 @@ func resolveAuthMode(cfg config) (resolvedAuth, error) {
 	case authModeGeminiAPI:
 		if cfg.apiKey == "" && !cfg.allowClientAPIKey {
 			return resolvedAuth{}, os.ErrInvalid
+		}
+		if !cfg.liveModelExplicit {
+			liveModel = livebridge.DefaultGeminiAPIModel
 		}
 		return resolvedAuth{
 			authMode:       authModeGeminiAPI,
@@ -180,7 +183,7 @@ func resolveAuthMode(cfg config) (resolvedAuth, error) {
 		if err != nil {
 			if cfg.allowClientAPIKey {
 				if !cfg.liveModelExplicit {
-					liveModel = "gemini-4-live"
+					liveModel = livebridge.DefaultGeminiAPIModel
 				}
 				return resolvedAuth{
 					authMode:       authModeBYOK,
@@ -194,6 +197,9 @@ func resolveAuthMode(cfg config) (resolvedAuth, error) {
 		inferredMode := authModeVertex
 		if backend == backendGeminiAPI {
 			inferredMode = authModeGeminiAPI
+			if !cfg.liveModelExplicit {
+				liveModel = livebridge.DefaultGeminiAPIModel
+			}
 		}
 		return resolvedAuth{
 			authMode:       inferredMode,
@@ -210,7 +216,7 @@ func resolveLiveBackend(cfg config) (string, error) {
 	backend := strings.ToLower(strings.TrimSpace(cfg.liveBackend))
 	if backend == "" {
 		if strings.EqualFold(cfg.useVertexEnv, "false") ||
-			isGemini4Live(cfg.liveModel) ||
+			isGeminiAPIOnlyLiveModel(cfg.liveModel) ||
 			(cfg.projectID == "" && cfg.apiKey != "") {
 			backend = backendGeminiAPI
 		} else {

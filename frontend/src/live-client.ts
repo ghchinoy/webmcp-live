@@ -51,6 +51,7 @@ export interface TranscriptLine {
 export interface LiveOptions {
   voice?: string;
   seeResults: boolean;
+  googleSearch?: boolean;
   policy: ToolChangePolicy;
   /** Returns a client-stored Gemini Developer API key (BYOK mode only). */
   getApiKey?: () => string;
@@ -176,6 +177,7 @@ export class LiveClient extends EventTarget {
           voice: this.options.voice ?? '',
           tools,
           seeResults: this.options.seeResults,
+          ...(this.options.googleSearch ? { googleSearch: true } : {}),
           ...(apiKey ? { apiKey } : {}),
           ...(handle ? { resumptionHandle: handle } : {}),
           ...(this.options.sid ? { sid: this.options.sid } : {}),

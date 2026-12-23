@@ -2,7 +2,7 @@
 
 A voice-driven browser image studio whose 17 capabilities are registered once as
 [WebMCP](https://github.com/webmachinelearning/webmcp) tools (`document.modelContext`)
-and bridged to **Gemini Live** (`gemini-4-live` / `gemini-3.8-live`) through
+and bridged to **Gemini Live** (`gemini-live-1` / `gemini-3.8-live`) through
 [`github.com/ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge) and
 [`@ghchinoy/livebridge`](https://www.npmjs.com/package/@ghchinoy/livebridge).
 
@@ -53,15 +53,15 @@ and **WebMCP diagnostics** in the side panel shows which one the browser uses.
 
 | Env var | Default | |
 | --- | --- | --- |
-| `WEBMCP_AUTH_MODE` | *(auto)* | Startup auth mode: `vertex` (GCP ADC), `gemini-api` (server `GEMINI_API_KEY`), or `byok` (browser-stored IndexedDB key, no server credentials needed; defaults Live to `gemini-4-live`) |
+| `WEBMCP_AUTH_MODE` | *(auto)* | Startup auth mode: `vertex` (GCP ADC), `gemini-api` (server `GEMINI_API_KEY`), or `byok` (browser-stored IndexedDB key, no server credentials needed; defaults Live to `gemini-live-1`) |
 | `ALLOW_CLIENT_API_KEY` | `false` | Optional hybrid switch (`true`) allowing a browser-stored IndexedDB key alongside a server-configured backend; always `true` in `byok` mode |
 | `GOOGLE_CLOUD_PROJECT` | *(required for Vertex)* | ADC for Vertex AI Live (`gemini-3.8-live`) and image models (`global`) |
-| `GEMINI_API_KEY` | | Gemini Developer API (`v1beta`) key; auto-selected when `GEMINI_LIVE_MODEL=gemini-4-live`, `GOOGLE_GENAI_USE_VERTEXAI=false`, or `GOOGLE_CLOUD_PROJECT` is unset |
+| `GEMINI_API_KEY` | | Gemini Developer API (`v1beta`) key; auto-selected when `GEMINI_LIVE_MODEL=gemini-live-1` (or `gemini-4-live`), `GOOGLE_GENAI_USE_VERTEXAI=false`, or `GOOGLE_CLOUD_PROJECT` is unset |
 | `GEMINI_LIVE_BACKEND` | *(auto)* | Optional override: `vertex` or `gemini-api` |
 | `GOOGLE_CLOUD_LOCATION` | `us-central1` | Vertex AI Live location (`gemini-3.8-live` is not on `global`) |
-| `GEMINI_LIVE_MODEL` | `gemini-3.8-live` | `gemini-3.8-live` (Vertex / API key) or `gemini-4-live` (Gemini Developer API `v1beta`) |
+| `GEMINI_LIVE_MODEL` | `gemini-live-1` *(API/BYOK)* / `gemini-3.8-live` *(Vertex)* | `gemini-live-1` (default on Gemini Developer API `v1beta` / BYOK; `gemini-4-live` also supported) or `gemini-3.8-live` (Vertex AI `v1beta1`) |
 | `GEMINI_LIVE_VOICE` | `Callirrhoe` | Default prebuilt voice (`Callirrhoe` works on both Vertex AI and Developer API; selectable in Experiment settings) |
-| `GEMINI_LIVE_THINKING_LEVEL` | `MINIMAL` *(on 4 Live)* | Unified thinking level for `gemini-4-live`: `MINIMAL` (lowest latency), `LOW`, `MEDIUM`, `HIGH` |
+| `GEMINI_LIVE_THINKING_LEVEL` | `MINIMAL` *(on `gemini-live-1` / `gemini-4-live`)* | Unified thinking level for `gemini-live-1` and `gemini-4-live`: `MINIMAL` (lowest latency), `LOW`, `MEDIUM`, `HIGH` |
 | `GEMINI_IMAGE_LOCATION` | `global` | |
 | `GEMINI_IMAGE_MODEL` | `gemini-nano-banana-2.1` | `quality: "fast"` (default, Nano Banana 2.1) |
 | `GEMINI_IMAGE_MODEL_HIGH` | `gemini-nano-banana-3` | `quality: "high"` (Nano Banana 3) |
@@ -69,10 +69,10 @@ and **WebMCP diagnostics** in the side panel shows which one the browser uses.
 | `PORT` | `8090` | |
 | `WEBMCP_OT_TOKEN` | | WebMCP Origin Trial token, sent as an `Origin-Trial` header (deployed origin) |
 
-To test **`gemini-4-live`** (`v1beta`) for Live voice while keeping image generation on Vertex AI `global`:
+To test **`gemini-live-1`** (`v1beta`) for Live voice while keeping image generation on Vertex AI `global`:
 
 ```bash
-GEMINI_API_KEY="your-key" GEMINI_LIVE_MODEL=gemini-4-live LOG_LEVEL=debug make dev
+GEMINI_API_KEY="your-key" GEMINI_LIVE_MODEL=gemini-live-1 LOG_LEVEL=debug make dev
 ```
 
 To run in **strict BYOK (Bring Your Own Key)** mode — end-user Gemini Developer API key is the **only** credential accepted (ambient server `GEMINI_API_KEY` and `GOOGLE_CLOUD_PROJECT` are ignored), stored in browser IndexedDB (`webmcp-live-keys`) and sent per request via `X-Gemini-Api-Key` / initial WS setup JSON (never in URLs or logs):
@@ -110,7 +110,7 @@ cp .deploy.env.example .deploy.env   # fill in your GCP project, service, domain
 ./scripts/deploy.sh --service webmcp-live-byok --auth-mode byok --public \
   --service-account webmcp-live-byok-run@<project>.iam.gserviceaccount.com --dry-run
 
-# Internal BYOK behind IAP (defaults to gemini-4-live)
+# Internal BYOK behind IAP (defaults to gemini-live-1)
 ./scripts/deploy.sh --service webmcp-lab-byok --auth-mode byok --dry-run
 ```
 

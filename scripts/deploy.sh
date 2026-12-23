@@ -28,8 +28,8 @@ Usage: ./scripts/deploy.sh [options]
   --region REGION           Cloud Run region and Live location (default us-central1)
   --service NAME            Cloud Run service (default webmcp-live)
   --auth-mode MODE          Auth mode: byok (default), vertex, or gemini-api
-  --live-model MODEL        Gemini Live model (env GEMINI_LIVE_MODEL; defaults to gemini-4-live
-                            in byok mode, gemini-3.8-live otherwise)
+  --live-model MODEL        Gemini Live model (env GEMINI_LIVE_MODEL; defaults to gemini-live-1
+                            in byok / gemini-api mode, gemini-3.8-live in vertex mode)
   --public                  Deploy without IAP (--allow-unauthenticated). Only allowed with
                             --auth-mode byok. Defaults to 1 vCPU, 512Mi, timeout 720s,
                             concurrency 40, and --max-instances 3.
@@ -201,8 +201,8 @@ if [[ ! "$TRUSTED_PROXY_HOPS" =~ ^[0-9]+$ ]]; then
   die "--trusted-proxy-hops must be a non-negative integer (got '${TRUSTED_PROXY_HOPS}')"
 fi
 if [[ -z "$LIVE_MODEL" ]]; then
-  if [[ "$AUTH_MODE" == "byok" ]]; then
-    LIVE_MODEL="gemini-4-live"
+  if [[ "$AUTH_MODE" == "byok" || "$AUTH_MODE" == "gemini-api" ]]; then
+    LIVE_MODEL="gemini-live-1"
   else
     LIVE_MODEL="gemini-3.8-live"
   fi

@@ -18,8 +18,8 @@ Keeping one-time IAM/API setup out of `deploy.sh` prevents routine releases from
 | Topology | Auth mode | Access | Default Live model | Runtime SA IAM | Typical use |
 | --- | --- | --- | --- | --- | --- |
 | **Internal Vertex (default)** | `vertex` | IAP (`--iap --no-allow-unauthenticated`) | `gemini-3.8-live` (`us-central1`) | `roles/aiplatform.user` | Internal team demo billed to the GCP project |
-| **Internal BYOK** | `byok` | IAP (`--iap --no-allow-unauthenticated`) | `gemini-4-live` (`v1beta`) | **Zero project roles** | Internal team testing `gemini-4-live` / Developer API with personal keys |
-| **Public BYOK** | `byok` | Public (`--public` → `--allow-unauthenticated`) | `gemini-4-live` (`v1beta`) | **Zero project roles** | External demo where every visitor supplies their own Gemini API key |
+| **Internal BYOK** | `byok` | IAP (`--iap --no-allow-unauthenticated`) | `gemini-live-1` (`v1beta`) | **Zero project roles** | Internal team testing `gemini-live-1` / Developer API with personal keys |
+| **Public BYOK** | `byok` | Public (`--public` → `--allow-unauthenticated`) | `gemini-live-1` (`v1beta`) | **Zero project roles** | External demo where every visitor supplies their own Gemini API key |
 
 > **Safety guardrail:** [`scripts/deploy.sh`](../scripts/deploy.sh) rejects `--public` unless `--auth-mode byok` is set, so a server-credentialed (`vertex` or `gemini-api`) service can never be exposed unauthenticated.
 
@@ -89,7 +89,7 @@ Always run `--dry-run` first to inspect the exact `gcloud` commands and environm
 
 Remove `--dry-run` to deploy. Key defaults applied automatically for `--auth-mode byok --public`:
 - `WEBMCP_AUTH_MODE=byok`, `CLOUD_TRACE_PROJECT=<project>` (for Cloud Logging trace correlation only; `GOOGLE_CLOUD_PROJECT` is never set)
-- `GEMINI_LIVE_MODEL=gemini-4-live` (override with `--live-model`)
+- `GEMINI_LIVE_MODEL=gemini-live-1` (override with `--live-model`)
 - `GEMINI_IMAGE_MODEL=gemini-nano-banana-2.1`, `GEMINI_IMAGE_MODEL_HIGH=gemini-nano-banana-3`
 - `--allow-unauthenticated`, `--cpu 1 --memory 512Mi --no-cpu-throttling --timeout 720 --concurrency 40 --max-instances 3` (right-sized for a pure Go proxy with 10-minute Live sessions; override with `--cpu`, `--memory`, `--timeout`, `--concurrency`, `--max-instances`)
 
@@ -194,7 +194,7 @@ curl -sS https://studio.example.com/api/config | jq .
 Expect for a BYOK service:
 - `"authMode": "byok"`
 - `"liveBackend": "gemini-api"`
-- `"liveModel": "gemini-4-live"`
+- `"liveModel": "gemini-live-1"`
 - `"requiresClientKey": true`, `"allowClientKey": true`
 
 ### 5.2 Verify `Origin-Trial` header and embedded token origin
