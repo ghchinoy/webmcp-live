@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 
 - **Opt-In Search Grounding in Experiment Settings (`live.go`, `images.go`, `frontend/src/app.ts`, `frontend/src/live-client.ts`, `frontend/src/tools.ts`):**
@@ -89,7 +91,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - WCAG 2.2 `<board-thumbs>` semantic `<ul>` with 24×24 px sibling `<button>` delete controls and updated `/about` ("What is WebMCP?") explainer with canonical GitHub `FINDINGS.md` links.
   - One-time GCP bootstrap (`scripts/setup.sh`), Cloud Run deployment script (`scripts/deploy.sh`), deployment/production guides (`docs/deployment.md`, `docs/production-deployment.md`), and GitHub Actions CI.
 
-[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.0...v0.1.1
