@@ -1141,8 +1141,11 @@ func TestAPICORS(t *testing.T) {
 			if got := w.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
 				t.Errorf("%s: Access-Control-Allow-Methods = %q, want GET, POST, OPTIONS", path, got)
 			}
-			if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Content-Type") || !strings.Contains(got, apiKeyHeader) {
-				t.Errorf("%s: Access-Control-Allow-Headers = %q, want Content-Type and %s", path, got, apiKeyHeader)
+			if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Content-Type") || !strings.Contains(got, apiKeyHeader) || !strings.Contains(got, sessionIDHeader) {
+				t.Errorf("%s: Access-Control-Allow-Headers = %q, want Content-Type, %s, and %s", path, got, apiKeyHeader, sessionIDHeader)
+			}
+			if got := w.Header().Get("Access-Control-Max-Age"); got != "600" {
+				t.Errorf("%s: Access-Control-Max-Age = %q, want 600", path, got)
 			}
 			if got := w.Header().Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
 				t.Errorf("%s: Cross-Origin-Resource-Policy = %q, want cross-origin", path, got)

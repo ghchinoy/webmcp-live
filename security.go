@@ -32,6 +32,7 @@ const (
 	staleBucketAge             = 5 * time.Minute
 	defaultMaxTotalSessions    = 20
 	defaultMaxSessionsPerIP    = 2
+	sessionIDHeader            = "X-Session-Id"
 )
 
 var (
@@ -77,7 +78,8 @@ func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+apiKeyHeader)
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+apiKeyHeader+", "+sessionIDHeader)
+			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -193,7 +195,7 @@ func requestLogger(r *http.Request) *slog.Logger {
 		"remoteIP", clientIP(r),
 		"path", r.URL.Path,
 	}
-	if sid := normalizeSessionID(r.Header.Get("X-Session-Id")); sid != "" {
+	if sid := normalizeSessionID(r.Header.Get(sessionIDHeader)); sid != "" {
 		attrs = append(attrs, "sid", sid)
 	}
 	if traceHeader := strings.TrimSpace(r.Header.Get("X-Cloud-Trace-Context")); traceHeader != "" {
