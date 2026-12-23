@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-23
+
+### Added
+
+- **WebMCP `outputSchema` Definitions for All 17 Tools (`frontend/src/tools.ts`, `frontend/src/tools.test.ts`, `frontend/src/app.ts`, PR #11):**
+  - Added reusable JSON Schema `outputSchema` definitions (`assetSummaryOutputSchema`, `boardStateOutputSchema`, `mutationOutputSchema`, `downloadOutputSchema`) to all 17 studio tools so external WebMCP browser agents and hosts can statically inspect tool return shapes.
+  - Added automated schema hygiene and runtime return-shape parity tests across all 17 tools.
+- **API CORS Headers & `OPTIONS` Preflight Handling (`security.go`, `main.go`, `main_test.go`, PR #12):**
+  - Emitted `Vary: Origin`, `Access-Control-Allow-Origin`, and `Cross-Origin-Resource-Policy: cross-origin` on allowlisted cross-origin `/api/*` requests (`ALLOWED_ORIGINS` / loopback dev), while rejecting disallowed origins with `403` and no CORS headers.
+  - Answered allowlisted `OPTIONS` preflights on `/api/config`, `/api/telemetry`, `/api/images/generate`, and `/api/images/edit` with `204 No Content`, `Access-Control-Allow-Methods: GET, POST, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, X-Gemini-Api-Key, X-Session-Id`, and `Access-Control-Max-Age: 600` without consuming per-IP image rate-limit tokens.
+
 ## [0.1.2] - 2026-12-21
 
 ### Changed
@@ -64,7 +75,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - WCAG 2.2 `<board-thumbs>` semantic `<ul>` with 24×24 px sibling `<button>` delete controls and updated `/about` ("What is WebMCP?") explainer with canonical GitHub `FINDINGS.md` links.
   - One-time GCP bootstrap (`scripts/setup.sh`), Cloud Run deployment script (`scripts/deploy.sh`), deployment/production guides (`docs/deployment.md`, `docs/production-deployment.md`), and GitHub Actions CI.
 
-[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ghchinoy/webmcp-live/releases/tag/v0.1.0
