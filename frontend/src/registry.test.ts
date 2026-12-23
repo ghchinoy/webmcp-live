@@ -615,4 +615,77 @@ describe('ToolHost', () => {
     host.unregisterAll();
     board.close();
   });
+
+  it('does not leave fast tools stuck in host.running when Chrome dispatches toolactivated after execute() completes', async () => {
+    const board = await freshBoard();
+    const mc = new FakeModelContext('spec');
+    const origExecute = mc.executeTool.bind(mc);
+    // Simulate Chrome 159 dispatching `toolactivated` on a macrotask after a
+    // fast microtask tool (like `list_assets`) has already resolved.
+    mc.executeTool = async (tool, input, options) => {
+      const res = await origExecute(tool, input, options);
+      setTimeout(() => {
+        mc.dispatchEvent(
+          Object.assign(new Event('toolactivated'), { toolName: tool.name }),
+        );
+      }, 0);
+      return res;
+    };
+
+    const host = new ToolHost(
+      (signal) => context(board, undefined, signal),
+      mc,
+    );
+    await host.register([echo]);
+
+    const observedRunning: string[][] = [];
+    host.addEventListener('running', () =>
+      observedRunning.push([...host.running]),
+    );
+
+    const out = await host.call(
+      'list_assets',
+      { fast: true },
+      new AbortController().signal,
+      'live',
+    );
+    expect(out).toEqual({ echo: { fast: true } });
+
+    // Let the queued post-completion `toolactivated` task fire.
+    await new Promise((r) => setTimeout(r, 20));
+    expect([...host.running]).toEqual([]);
+    expect(observedRunning.at(-1)).toEqual([]);
+
+    // Also verify overlapping concurrent calls keep the tool in `running`
+    // until all concurrent invocations finish.
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    let callIdx = 0;
+    const slow: ToolDef = {
+      name: 'describe_board',
+      description: 'slow',
+      inputSchema: { type: 'object' },
+      execute: () =>
+        new Promise((resolve) => {
+          const i = callIdx++;
+          const done = () => resolve({ result: { ok: true, i } });
+          if (i === 0) releaseFirst = done;
+          else releaseSecond = done;
+        }),
+    };
+    await host.register([slow]);
+    const p1 = host.call('describe_board', {}, new AbortController().signal);
+    const p2 = host.call('describe_board', {}, new AbortController().signal);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(host.running.has('describe_board')).toBe(true);
+    releaseFirst();
+    await p1;
+    expect(host.running.has('describe_board')).toBe(true);
+    releaseSecond();
+    await p2;
+    expect([...host.running]).toEqual([]);
+
+    host.unregisterAll();
+    board.close();
+  });
 });
