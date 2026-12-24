@@ -33,6 +33,7 @@ const (
 	defaultMaxTotalSessions    = 20
 	defaultMaxSessionsPerIP    = 2
 	sessionIDHeader            = "X-Session-Id"
+	webmcpSurfaceHeader        = "X-WebMCP-Surface"
 )
 
 var (
@@ -78,7 +79,7 @@ func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if r.Method == http.MethodOptions {
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+apiKeyHeader+", "+sessionIDHeader)
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+apiKeyHeader+", "+sessionIDHeader+", "+webmcpSurfaceHeader)
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -185,6 +186,18 @@ func normalizeSessionID(raw string) string {
 		}
 	}
 	return string(buf[:len(s)])
+}
+
+// normalizeWebMCPSurface validates an optional X-WebMCP-Surface header against
+// the bounded 3-value WebMCP discovery surface allowlist to keep Cloud Logging
+// metric cardinality strictly low and prevent log injection.
+func normalizeWebMCPSurface(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "window.toolManager", "document.modelContext", "fallback":
+		return strings.TrimSpace(raw)
+	default:
+		return ""
+	}
 }
 
 // requestLogger returns a slog.Logger enriched with remoteIP, path, optional

@@ -30,7 +30,8 @@ Usage: ./scripts/observability.sh [options]
   --dry-run                 Print the plan and generated configs without mutating GCP
   -h, --help                Show this help
 
-Creates/updates 4 log-based counter metrics:
+Creates/updates 5 log-based counter metrics:
+  - <prefix>_page_loads             (label: surface)
   - <prefix>_page_tool_invocations  (labels: tool, caller, ok)
   - <prefix>_voice_sessions         (session_ended count)
   - <prefix>_image_generations      (labels: quality, path)
@@ -105,6 +106,7 @@ fi
 [[ "$SERVICE" =~ ^[a-z0-9-]+$ ]] || die "invalid --service '${SERVICE}'"
 [[ "$METRIC_PREFIX" =~ ^[a-z][a-z0-9_]*$ ]] || die "invalid --metric-prefix '${METRIC_PREFIX}'"
 
+M_PAGE_LOADS="${METRIC_PREFIX}_page_loads"
 M_TOOLS="${METRIC_PREFIX}_page_tool_invocations"
 M_SESSIONS="${METRIC_PREFIX}_voice_sessions"
 M_IMAGES="${METRIC_PREFIX}_image_generations"
@@ -115,6 +117,28 @@ TMPDIR_OBS="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_OBS"' EXIT
 
 BASE_FILTER='resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"'"${SERVICE}"'\"'
+
+cat > "${TMPDIR_OBS}/${M_PAGE_LOADS}.json" <<EOF
+{
+  "name": "${M_PAGE_LOADS}",
+  "description": "Browser studio page loads from GET /api/config carrying X-Session-Id or X-WebMCP-Surface.",
+  "filter": "${BASE_FILTER} AND jsonPayload.event=\"page_loaded\"",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "labels": [
+      {
+        "key": "surface",
+        "valueType": "STRING",
+        "description": "WebMCP discovery surface (window.toolManager, document.modelContext, fallback, or unknown)"
+      }
+    ]
+  },
+  "labelExtractors": {
+    "surface": "EXTRACT(jsonPayload.surface)"
+  }
+}
+EOF
 
 cat > "${TMPDIR_OBS}/${M_TOOLS}.json" <<EOF
 {
@@ -232,7 +256,7 @@ write_dashboard_json() {
         "widget": {
           "title": "Dashboard Guide",
           "text": {
-            "content": "**Callers:** Voice sessions (\`/ws/live\`) → *Voice Sessions* & *Voice Session Summaries* (\`session_ended\`). App UI (\`app\`) & external WebMCP agents (\`other_agent\`, e.g. Riptide) → *Page Tool Invocations* & *Recent Tool Invocations* (\`page_tool_invoked\`). All image calls → *Image Generations & Edits*. Correlate a single tab visit via ephemeral \`jsonPayload.sid\` (zero cookies/PII). Full widget guide: [docs/observability.md](https://github.com/ghchinoy/webmcp-live/blob/main/docs/observability.md)",
+            "content": "**Funnel & Callers:** Browser tab visits (\`page_loaded\`) → *Studio Page Loads (by WebMCP surface)*. Voice sessions (\`/ws/live\`) → *Voice Sessions* & *Voice Session Summaries* (\`session_ended\`). App UI (\`app\`) & external WebMCP agents (\`other_agent\`, e.g. Riptide) → *Page Tool Invocations* & *Recent Tool Invocations* (\`page_tool_invoked\`). All image calls → *Image Generations & Edits*. Correlate a single tab visit via ephemeral \`jsonPayload.sid\` (zero cookies/PII). Full widget guide: [docs/observability.md](https://github.com/ghchinoy/webmcp-live/blob/main/docs/observability.md)",
             "format": "MARKDOWN"
           }
         }
@@ -371,29 +395,26 @@ write_dashboard_json() {
         "width": 6,
         "height": 4,
         "widget": {
-          "title": "WebMCP Page Tool Invocations (by tool & caller)",
+          "title": "Studio Page Loads (by WebMCP surface)",
           "xyChart": {
             "dataSets": [
               {
                 "plotType": "STACKED_BAR",
-                "legendTemplate": "\${metric.labels.tool} (\${metric.labels.caller})",
+                "legendTemplate": "\${metric.labels.surface}",
                 "timeSeriesQuery": {
                   "timeSeriesFilter": {
-                    "filter": "metric.type=\"logging.googleapis.com/user/${M_TOOLS}\" resource.type=\"cloud_run_revision\"",
+                    "filter": "metric.type=\"logging.googleapis.com/user/${M_PAGE_LOADS}\" resource.type=\"cloud_run_revision\"",
                     "aggregation": {
                       "alignmentPeriod": "300s",
                       "perSeriesAligner": "ALIGN_SUM",
                       "crossSeriesReducer": "REDUCE_SUM",
-                      "groupByFields": [
-                        "metric.label.tool",
-                        "metric.label.caller"
-                      ]
+                      "groupByFields": ["metric.label.surface"]
                     }
                   }
                 }
               }
             ],
-            "yAxis": { "label": "calls", "scale": "LINEAR" }
+            "yAxis": { "label": "loads", "scale": "LINEAR" }
           }
         }
       },
@@ -431,6 +452,38 @@ write_dashboard_json() {
         "width": 6,
         "height": 4,
         "widget": {
+          "title": "WebMCP Page Tool Invocations (by tool & caller)",
+          "xyChart": {
+            "dataSets": [
+              {
+                "plotType": "STACKED_BAR",
+                "legendTemplate": "\${metric.labels.tool} (\${metric.labels.caller})",
+                "timeSeriesQuery": {
+                  "timeSeriesFilter": {
+                    "filter": "metric.type=\"logging.googleapis.com/user/${M_TOOLS}\" resource.type=\"cloud_run_revision\"",
+                    "aggregation": {
+                      "alignmentPeriod": "300s",
+                      "perSeriesAligner": "ALIGN_SUM",
+                      "crossSeriesReducer": "REDUCE_SUM",
+                      "groupByFields": [
+                        "metric.label.tool",
+                        "metric.label.caller"
+                      ]
+                    }
+                  }
+                }
+              }
+            ],
+            "yAxis": { "label": "calls", "scale": "LINEAR" }
+          }
+        }
+      },
+      {
+        "xPos": 6,
+        "yPos": 14,
+        "width": 6,
+        "height": 4,
+        "widget": {
           "title": "Image Generations & Edits (by path & quality)",
           "xyChart": {
             "dataSets": [
@@ -458,8 +511,8 @@ write_dashboard_json() {
         }
       },
       {
-        "xPos": 6,
-        "yPos": 14,
+        "xPos": 0,
+        "yPos": 18,
         "width": 6,
         "height": 4,
         "widget": {
@@ -487,8 +540,21 @@ write_dashboard_json() {
         }
       },
       {
-        "xPos": 0,
+        "xPos": 6,
         "yPos": 18,
+        "width": 6,
+        "height": 4,
+        "widget": {
+          "title": "Recent Studio Page Loads (page_loaded — sid & WebMCP surface)",
+          "logsPanel": {
+            "resourceNames": ["projects/${PROJECT}"],
+            "filter": "${BASE_FILTER} AND jsonPayload.event=\"page_loaded\""
+          }
+        }
+      },
+      {
+        "xPos": 0,
+        "yPos": 22,
         "width": 12,
         "height": 5,
         "widget": {
@@ -501,7 +567,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 0,
-        "yPos": 23,
+        "yPos": 27,
         "width": 6,
         "height": 5,
         "widget": {
@@ -514,7 +580,7 @@ write_dashboard_json() {
       },
       {
         "xPos": 6,
-        "yPos": 23,
+        "yPos": 27,
         "width": 6,
         "height": 5,
         "widget": {
@@ -536,7 +602,7 @@ WebMCP Live Cloud Observability plan
   Config file   : ${ENV_FILE:-none}
   Project       : ${PROJECT}
   Service       : ${SERVICE}
-  Metrics (4)   : ${M_TOOLS}, ${M_SESSIONS}, ${M_IMAGES}, ${M_SECURITY}
+  Metrics (5)   : ${M_PAGE_LOADS}, ${M_TOOLS}, ${M_SESSIONS}, ${M_IMAGES}, ${M_SECURITY}
   Dashboard     : ${DASHBOARD_TITLE}
 PLAN
 
@@ -557,6 +623,7 @@ upsert_metric() {
   fi
 }
 
+upsert_metric "$M_PAGE_LOADS" "${TMPDIR_OBS}/${M_PAGE_LOADS}.json"
 upsert_metric "$M_TOOLS" "${TMPDIR_OBS}/${M_TOOLS}.json"
 upsert_metric "$M_SESSIONS" "${TMPDIR_OBS}/${M_SESSIONS}.json"
 upsert_metric "$M_IMAGES" "${TMPDIR_OBS}/${M_IMAGES}.json"

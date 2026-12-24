@@ -1,6 +1,6 @@
 # Cloud Observability Dashboard & Session Guide
 
-`webmcp-live` emits privacy-safe structured JSON logs (zero prompts, arguments, media, API keys, or persistent user tracking cookies) and ships an idempotent [`scripts/observability.sh`](../scripts/observability.sh) bootstrap script that creates **4 low-cardinality Cloud Logging metrics** and a **Cloud Monitoring dashboard** (`WebMCP × Gemini Live (<service>)`).
+`webmcp-live` emits privacy-safe structured JSON logs (zero prompts, arguments, media, API keys, or persistent user tracking cookies) and ships an idempotent [`scripts/observability.sh`](../scripts/observability.sh) bootstrap script that creates **5 low-cardinality Cloud Logging metrics** and a **Cloud Monitoring dashboard** (`WebMCP × Gemini Live (<service>)`).
 
 ```bash
 ./scripts/observability.sh --dry-run
@@ -16,6 +16,7 @@ Every browser tab load generates an **ephemeral 8-character hex `sid`** in JavaS
 - **Zero persistence, zero PII:** Never written to cookies, `localStorage`, or IndexedDB; refreshing the page generates a brand-new `sid`.
 - **Validated server-side:** [`normalizeSessionID()`](../security.go) accepts only 8–16 ASCII hex characters and omits anything else (preventing log injection).
 - **Attached everywhere one tab talks to the server:**
+  - `GET /api/config` (`X-Session-Id` + `X-WebMCP-Surface` headers → `page_loaded` event recording browser WebMCP surface: `window.toolManager`, `document.modelContext`, `fallback`, or `unknown`; bare `curl` / health checks without these headers do not emit `page_loaded`)
   - `POST /api/telemetry` (`jsonPayload.sid`) — local UI (`app`) and external WebMCP browser agents (`other_agent`, e.g. Riptide)
   - `POST /api/images/generate` and `POST /api/images/edit` (`X-Session-Id` header → `jsonPayload.sid`)
   - `GET /ws/live` (`setupMessage.sid` → `session_started`, tool logs, and `session_ended`)
@@ -51,27 +52,31 @@ Summarizes the caller-to-chart mapping and links back to this guide directly ins
 4. **Network Egress Bytes (per 5m):**
    Tracks outbound bytes (`sent_bytes_count`). A normal page visit transfers ~200 KB; a cold `ffmpeg.wasm` load transfers **~8 MB** (Brotli pre-compressed, cached `immutable` for 1 year); each generated/edited image transfers ~800 KB–1 MB. Pairs with the **50 GB/hr egress alert** in [Production Deployment](production-deployment.md#4-alerts--billing-guardrails-0-setup--do-before-public-launch).
 
-### Row 2 — WebMCP & Gemini Usage (4 log-based counter metrics)
+### Row 2 — WebMCP & Gemini Usage (5 log-based counter metrics + Page Loads stream)
 
 > **Note:** Log-based metrics count events emitted **after** the metric was created (`./scripts/observability.sh`). Historical events from before creation remain queryable in the Logs Panels below.
 
-5. **WebMCP Page Tool Invocations (by tool & caller)** (`logging.googleapis.com/user/webmcp_live_page_tool_invocations`):
-   Stacked bar count of every `POST /api/telemetry` beacon, labeled `${tool} (${caller})` (e.g. `crop_image (other_agent)` or `filter_image (app)`). Labels are strictly bounded to the 17-tool allowlist and 2 caller values to keep metric cardinality tiny.
+5. **Studio Page Loads (by WebMCP surface)** (`logging.googleapis.com/user/webmcp_live_page_loads`):
+   Stacked bar count of browser app initializations (`page_loaded` from `GET /api/config` with `X-Session-Id` / `X-WebMCP-Surface`), grouped by the 3-value allowlisted WebMCP surface (`window.toolManager`, `document.modelContext`, `fallback`, or `unknown`). Measures real browser visits and WebMCP Origin Trial adoption while ignoring bare `curl` probes.
 6. **Gemini Live Voice Sessions (completed)** (`logging.googleapis.com/user/webmcp_live_voice_sessions`):
    Counts `session_ended` events—each unit represents **1 completed voice session**.
-7. **Image Generations & Edits (by path & quality)** (`logging.googleapis.com/user/webmcp_live_image_generations`):
+7. **WebMCP Page Tool Invocations (by tool & caller)** (`logging.googleapis.com/user/webmcp_live_page_tool_invocations`):
+   Stacked bar count of every `POST /api/telemetry` beacon, labeled `${tool} (${caller})` (e.g. `crop_image (other_agent)` or `filter_image (app)`). Labels are strictly bounded to the 17-tool allowlist and 2 caller values to keep metric cardinality tiny.
+8. **Image Generations & Edits (by path & quality)** (`logging.googleapis.com/user/webmcp_live_image_generations`):
    Counts every completed `/api/images/generate` and `/api/images/edit` call, split by `fast` (Nano Banana 2.1) and `high` (Nano Banana 3). Covers **all** callers (voice, app UI, and external agents).
-8. **Security & Guardrail Events** (`logging.googleapis.com/user/webmcp_live_security_events`):
+9. **Security & Guardrail Events** (`logging.googleapis.com/user/webmcp_live_security_events`):
    Counts `origin_rejected` (`403`), `rate_limited` (`429`), `session_cap_rejected` (`429`), and `setup_timeout`. Should remain **0** during normal usage; spikes highlight abuse or misconfigured `ALLOWED_ORIGINS`.
+10. **Recent Studio Page Loads (`page_loaded`):**
+    Live stream of browser app boots showing `sid`, `surface` (`document.modelContext` / `window.toolManager` / `fallback`), and `remoteIP`.
 
 ### Row 3 — Live Event Streams (embedded Cloud Logging Logs Panels, free)
 
-9. **Voice Session Summaries (`session_ended`):**
-   **One row per completed voice session.** Expand any row to inspect `sid`, `durationMs`, `turns`, `interruptedTurns`, `toolCalls`, `toolCounts` (exact tool histogram for that voice session), and `remoteIP`.
-10. **Recent Tool Invocations (`page_tool_invoked`):**
+11. **Voice Session Summaries (`session_ended`):**
+    **One row per completed voice session.** Expand any row to inspect `sid`, `durationMs`, `turns`, `interruptedTurns`, `toolCalls`, `toolCounts` (exact tool histogram for that voice session), and `remoteIP`.
+12. **Recent Tool Invocations (`page_tool_invoked`):**
     Chronological stream of `app` and `other_agent` tool invocations showing `sid`, `tool`, `caller`, `ms`, `ok`, and `remoteIP`.
-11. **Warnings & Rejections (`severity >= WARNING`):**
-    Shows upstream API failures (`image_call_failed`, `live_connect_failed`—with keys redacted), missing BYOK keys (`missing_api_key`), and blocked requests (`origin_rejected`, `rate_limited`).
+13. **Warnings & Rejections (`severity >= WARNING`):**
+    Shows upstream API failures (`image_call_failed`, `live_connect_failed`—with keys redacted and low-cardinality `reason`: `invalid_api_key` | `timeout` | `canceled` | `upstream_error`), validation rejections (`image_bad_request` with `reason`), missing BYOK keys (`missing_api_key`), and blocked requests (`origin_rejected`, `rate_limited`).
 
 ---
 

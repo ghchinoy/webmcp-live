@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-24
+
+### Added
+
+- **Page-Load Funnel, WebMCP Surface & Structured Error Telemetry (`main.go`, `security.go`, `images.go`, `live.go`, `frontend/src/app.ts`, `scripts/observability.sh`, `docs/observability.md`):**
+  - Attached `X-Session-Id` and `X-WebMCP-Surface` (`window.toolManager` | `document.modelContext` | `fallback`) on `GET /api/config` (and allowed `X-WebMCP-Surface` in CORS preflights), emitting a zero-PII `page_loaded` event for real browser app loads (excluding bare `curl`/health probes).
+  - Added low-cardinality `reason` enum (`invalid_api_key` | `timeout` | `canceled` | `upstream_error`) to `image_call_failed` and `live_connect_failed`, plus structured `image_bad_request` (`status`, `reason`, zero prompt text) on `/api/images/*` `400`/`413` rejections.
+  - Added the 5th Cloud Logging counter metric (`webmcp_live_page_loads`, labeled by `surface`), **Studio Page Loads (by WebMCP surface)** chart, and **Recent Studio Page Loads** Logs Panel to `scripts/observability.sh`.
+
 ### Changed
 
 - **Upgraded `livebridge` to `v0.12.0` (`go.mod`, `frontend/package.json`, `frontend/src/registry.ts`, `live.go`):**
@@ -104,7 +113,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - WCAG 2.2 `<board-thumbs>` semantic `<ul>` with 24×24 px sibling `<button>` delete controls and updated `/about` ("What is WebMCP?") explainer with canonical GitHub `FINDINGS.md` links.
   - One-time GCP bootstrap (`scripts/setup.sh`), Cloud Run deployment script (`scripts/deploy.sh`), deployment/production guides (`docs/deployment.md`, `docs/production-deployment.md`), and GitHub Actions CI.
 
-[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.2...v0.1.3

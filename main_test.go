@@ -1159,8 +1159,8 @@ func TestAPICORS(t *testing.T) {
 			if got := w.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
 				t.Errorf("%s: Access-Control-Allow-Methods = %q, want GET, POST, OPTIONS", path, got)
 			}
-			if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Content-Type") || !strings.Contains(got, apiKeyHeader) || !strings.Contains(got, sessionIDHeader) {
-				t.Errorf("%s: Access-Control-Allow-Headers = %q, want Content-Type, %s, and %s", path, got, apiKeyHeader, sessionIDHeader)
+			if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Content-Type") || !strings.Contains(got, apiKeyHeader) || !strings.Contains(got, sessionIDHeader) || !strings.Contains(got, webmcpSurfaceHeader) {
+				t.Errorf("%s: Access-Control-Allow-Headers = %q, want Content-Type, %s, %s, and %s", path, got, apiKeyHeader, sessionIDHeader, webmcpSurfaceHeader)
 			}
 			if got := w.Header().Get("Access-Control-Max-Age"); got != "600" {
 				t.Errorf("%s: Access-Control-Max-Age = %q, want 600", path, got)
@@ -1439,6 +1439,121 @@ func TestImageSearchGrounding(t *testing.T) {
 		}
 		if !out.Grounded {
 			t.Errorf("response grounded = false, want true")
+		}
+	})
+}
+
+func TestStructuredTelemetryAdditions(t *testing.T) {
+	t.Run("page_loaded_emitted_for_browser_config_fetch_and_omitted_for_bare_curl", func(t *testing.T) {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		defer slog.SetDefault(prev)
+
+		h := newMux(
+			config{distDir: t.TempDir(), authMode: authModeBYOK, liveModel: "gemini-live-1"},
+			&imageService{authMode: authModeBYOK, allowClientKey: true},
+			&liveBridge{authMode: authModeBYOK, allowClientKey: true, backend: backendGeminiAPI, model: "gemini-live-1"},
+		)
+
+		// Bare curl /api/config without sid or surface must not inflate page_loaded.
+		wBare := httptest.NewRecorder()
+		h.ServeHTTP(wBare, httptest.NewRequest(http.MethodGet, "http://example.test/api/config", nil))
+		if wBare.Code != http.StatusOK {
+			t.Fatalf("bare status = %d", wBare.Code)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("bare /api/config unexpectedly logged: %s", buf.String())
+		}
+
+		// Browser page load with valid sid + allowlisted surface logs page_loaded.
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/api/config", nil)
+		req.Header.Set("Origin", "http://example.test")
+		req.Header.Set(sessionIDHeader, "a1b2c3d4")
+		req.Header.Set(webmcpSurfaceHeader, "document.modelContext")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("browser status = %d", w.Code)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v (%s)", err, buf.String())
+		}
+		if entry["event"] != "page_loaded" || entry["sid"] != "a1b2c3d4" || entry["surface"] != "document.modelContext" {
+			t.Errorf("log entry = %+v, want page_loaded/a1b2c3d4/document.modelContext", entry)
+		}
+
+		// Spoofed/unknown surface header is normalized to "unknown" when sid is valid.
+		buf.Reset()
+		reqSpoof := httptest.NewRequest(http.MethodGet, "http://example.test/api/config", nil)
+		reqSpoof.Header.Set("Origin", "http://example.test")
+		reqSpoof.Header.Set(sessionIDHeader, "deadbeef")
+		reqSpoof.Header.Set(webmcpSurfaceHeader, "evil\ninjected")
+		wSpoof := httptest.NewRecorder()
+		h.ServeHTTP(wSpoof, reqSpoof)
+		var spoofEntry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &spoofEntry); err != nil {
+			t.Fatalf("unmarshal spoof log: %v", err)
+		}
+		if spoofEntry["surface"] != "unknown" {
+			t.Errorf("spoofed surface = %v, want unknown", spoofEntry["surface"])
+		}
+	})
+
+	t.Run("image_bad_request_and_failure_reasons", func(t *testing.T) {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		defer slog.SetDefault(prev)
+
+		svc := &imageService{
+			authMode:       authModeBYOK,
+			allowClientKey: true,
+			model:          "gemini-nano-banana-2.1",
+			generateForKey: func(_ context.Context, _, _ string, _ []*genai.Part, _ string) (*genai.Blob, error) {
+				return nil, context.DeadlineExceeded
+			},
+		}
+		reqBad := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"cat","aspect_ratio":"21:9","quality":"fast"}`))
+		reqBad.Header.Set(sessionIDHeader, "1234abcd")
+		wBad := httptest.NewRecorder()
+		svc.handleGenerate(wBad, reqBad)
+		if wBad.Code != http.StatusBadRequest {
+			t.Fatalf("bad aspect status = %d, want 400", wBad.Code)
+		}
+		var badEntry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &badEntry); err != nil {
+			t.Fatalf("unmarshal bad log: %v", err)
+		}
+		if badEntry["event"] != "image_bad_request" || badEntry["reason"] != "unsupported_aspect_ratio" || badEntry["sid"] != "1234abcd" {
+			t.Errorf("bad log = %+v", badEntry)
+		}
+
+		buf.Reset()
+		reqTimeout := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"cat"}`))
+		reqTimeout.Header.Set(apiKeyHeader, "AIza-test")
+		wTimeout := httptest.NewRecorder()
+		svc.handleGenerate(wTimeout, reqTimeout)
+		if wTimeout.Code != http.StatusBadGateway {
+			t.Fatalf("timeout status = %d, want 502", wTimeout.Code)
+		}
+		var errEntry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &errEntry); err != nil {
+			t.Fatalf("unmarshal timeout log: %v", err)
+		}
+		if errEntry["event"] != "image_call_failed" || errEntry["reason"] != "timeout" {
+			t.Errorf("timeout log = %+v, want image_call_failed/timeout", errEntry)
+		}
+
+		if got := classifyUpstreamFailure(errors.New("API_KEY_INVALID")); got != "invalid_api_key" {
+			t.Errorf("classifyUpstreamFailure(invalid key) = %q", got)
+		}
+		if got := classifyUpstreamFailure(context.Canceled); got != "canceled" {
+			t.Errorf("classifyUpstreamFailure(canceled) = %q", got)
+		}
+		if got := classifyUpstreamFailure(errors.New("503 unavailable")); got != "upstream_error" {
+			t.Errorf("classifyUpstreamFailure(503) = %q", got)
 		}
 	})
 }

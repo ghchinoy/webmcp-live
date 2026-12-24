@@ -250,7 +250,7 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 	_ = conn.SetReadDeadline(time.Time{})
 	ws.SetReadLimit(maxMessageBytes)
 
-	if sid := normalizeSessionID(setup.SID); sid != "" && normalizeSessionID(r.Header.Get("X-Session-Id")) == "" {
+	if sid := normalizeSessionID(setup.SID); sid != "" && normalizeSessionID(r.Header.Get(sessionIDHeader)) == "" {
 		reqLog = reqLog.With("sid", sid)
 	}
 
@@ -318,8 +318,10 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		upstream, err = connector.Connect(ctx, b.model, b.location, cfg)
 	}
 	if err != nil {
+		reason := classifyUpstreamFailure(err)
 		reqLog.Error("connecting to Gemini Live",
 			"event", "live_connect_failed",
+			"reason", reason,
 			"backend", backend,
 			"model", b.model,
 			"clientKeyProvided", clientKey != "",
@@ -327,7 +329,7 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 			"resumptionFallback", resumptionFallback,
 			"err", redactSecret(err.Error(), clientKey, b.serverAPIKey, resumptionHandle),
 		)
-		if isInvalidAPIKeyError(err) {
+		if reason == "invalid_api_key" {
 			_ = ws.WriteJSON(map[string]any{
 				"type":    "error",
 				"code":    "invalid_api_key",

@@ -416,7 +416,13 @@ export class WebmcpLab extends LitElement {
 
   private async loadServerConfig(): Promise<void> {
     try {
-      const resp = await fetch('/api/config', { cache: 'no-store' });
+      const resp = await fetch('/api/config', {
+        cache: 'no-store',
+        headers: {
+          'X-Session-Id': TAB_SESSION_ID,
+          'X-WebMCP-Surface': this.host.diagnostics.surface,
+        },
+      });
       if (!resp.ok) return;
       const cfg = (await resp.json()) as ServerConfig;
       this.serverConfig = cfg;

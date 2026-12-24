@@ -115,6 +115,15 @@ type imageResponse struct {
 	Grounded bool   `json:"grounded,omitempty"`
 }
 
+func rejectImageRequest(w http.ResponseWriter, r *http.Request, status int, reason, msg string) {
+	requestLogger(r).Warn("image request rejected",
+		"event", "image_bad_request",
+		"status", status,
+		"reason", reason,
+	)
+	http.Error(w, msg, status)
+}
+
 func (s *imageService) handleGenerate(w http.ResponseWriter, r *http.Request) {
 	req, ok := decodeImageRequest(w, r)
 	if !ok {
@@ -122,18 +131,18 @@ func (s *imageService) handleGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" {
-		http.Error(w, "prompt is required", http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "missing_prompt", "prompt is required")
 		return
 	}
 	if len(req.Images) > maxReferenceImages {
-		http.Error(w, fmt.Sprintf("at most %d reference images allowed", maxReferenceImages), http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "too_many_references", fmt.Sprintf("at most %d reference images allowed", maxReferenceImages))
 		return
 	}
 	parts := make([]*genai.Part, 0, len(req.Images)+1)
 	for _, raw := range req.Images {
 		mimeType, data, err := parseImageDataURL(raw)
 		if err != nil {
-			http.Error(w, "invalid reference image: "+err.Error(), http.StatusBadRequest)
+			rejectImageRequest(w, r, http.StatusBadRequest, "invalid_reference_image", "invalid reference image: "+err.Error())
 			return
 		}
 		parts = append(parts, &genai.Part{InlineData: &genai.Blob{MIMEType: mimeType, Data: data}})
@@ -149,16 +158,16 @@ func (s *imageService) handleEdit(w http.ResponseWriter, r *http.Request) {
 	}
 	instruction := strings.TrimSpace(req.Instruction)
 	if instruction == "" {
-		http.Error(w, "instruction is required", http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "missing_instruction", "instruction is required")
 		return
 	}
 	mimeType, data, err := parseImageDataURL(req.Image)
 	if err != nil {
-		http.Error(w, "invalid image: "+err.Error(), http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "invalid_image", "invalid image: "+err.Error())
 		return
 	}
 	if len(req.Images) > maxReferenceImages-1 {
-		http.Error(w, fmt.Sprintf("at most %d extra reference images allowed", maxReferenceImages-1), http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "too_many_references", fmt.Sprintf("at most %d extra reference images allowed", maxReferenceImages-1))
 		return
 	}
 	parts := make([]*genai.Part, 0, len(req.Images)+2)
@@ -166,7 +175,7 @@ func (s *imageService) handleEdit(w http.ResponseWriter, r *http.Request) {
 	for _, raw := range req.Images {
 		refMime, refData, err := parseImageDataURL(raw)
 		if err != nil {
-			http.Error(w, "invalid reference image: "+err.Error(), http.StatusBadRequest)
+			rejectImageRequest(w, r, http.StatusBadRequest, "invalid_reference_image", "invalid reference image: "+err.Error())
 			return
 		}
 		parts = append(parts, &genai.Part{InlineData: &genai.Blob{MIMEType: refMime, Data: refData}})
@@ -181,14 +190,14 @@ func decodeImageRequest(w http.ResponseWriter, r *http.Request) (imageRequest, b
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
-			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			rejectImageRequest(w, r, http.StatusRequestEntityTooLarge, "body_too_large", "request too large")
 		} else {
-			http.Error(w, "invalid request body", http.StatusBadRequest)
+			rejectImageRequest(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		}
 		return req, false
 	}
 	if utf8.RuneCountInString(req.Prompt)+utf8.RuneCountInString(req.Instruction) > maxPromptRunes {
-		http.Error(w, fmt.Sprintf("prompt exceeds %d characters", maxPromptRunes), http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "prompt_too_long", fmt.Sprintf("prompt exceeds %d characters", maxPromptRunes))
 		return req, false
 	}
 	switch req.Quality {
@@ -196,11 +205,11 @@ func decodeImageRequest(w http.ResponseWriter, r *http.Request) (imageRequest, b
 		req.Quality = qualityFast
 	case qualityFast, qualityHigh:
 	default:
-		http.Error(w, `quality must be "fast" or "high"`, http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "invalid_quality", `quality must be "fast" or "high"`)
 		return req, false
 	}
 	if req.AspectRatio != "" && !aspectRatiosFor(req.Quality)[req.AspectRatio] {
-		http.Error(w, "unsupported aspect_ratio for quality "+req.Quality, http.StatusBadRequest)
+		rejectImageRequest(w, r, http.StatusBadRequest, "unsupported_aspect_ratio", "unsupported aspect_ratio for quality "+req.Quality)
 		return req, false
 	}
 	return req, true
@@ -249,8 +258,9 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 	}
 	if err != nil {
 		safeErr := redactSecret(err.Error(), clientKey, s.serverAPIKey)
-		reqLog.Warn("image call failed", "event", "image_call_failed", "model", model, "clientKeyProvided", clientKey != "", "searchRequested", req.GroundWithSearch, "err", safeErr)
-		if isInvalidAPIKeyError(err) {
+		reason := classifyUpstreamFailure(err)
+		reqLog.Warn("image call failed", "event", "image_call_failed", "reason", reason, "model", model, "clientKeyProvided", clientKey != "", "searchRequested", req.GroundWithSearch, "err", safeErr)
+		if reason == "invalid_api_key" {
 			http.Error(w, "Invalid or expired Gemini API key. Update your key in API key settings.", http.StatusUnauthorized)
 			return
 		}
@@ -339,6 +349,21 @@ func redactSecret(msg string, secrets ...string) string {
 		msg = strings.ReplaceAll(msg, secret, "[REDACTED]")
 	}
 	return msg
+}
+
+// classifyUpstreamFailure maps an upstream Gemini API error onto a bounded
+// low-cardinality reason enum for Cloud Logging / Monitoring dashboards.
+func classifyUpstreamFailure(err error) string {
+	switch {
+	case isInvalidAPIKeyError(err):
+		return "invalid_api_key"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "upstream_error"
+	}
 }
 
 // isInvalidAPIKeyError reports whether an upstream Gemini API error indicates

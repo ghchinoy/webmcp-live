@@ -347,9 +347,20 @@ type clientConfigResponse struct {
 }
 
 func handleClientConfig(cfg config, live *liveBridge) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
+		sid := normalizeSessionID(r.Header.Get(sessionIDHeader))
+		surface := normalizeWebMCPSurface(r.Header.Get(webmcpSurfaceHeader))
+		if sid != "" || surface != "" {
+			if surface == "" {
+				surface = "unknown"
+			}
+			requestLogger(r).Info("studio page loaded",
+				"event", "page_loaded",
+				"surface", surface,
+			)
+		}
 		mode := cfg.authMode
 		if mode == "" {
 			mode = authModeVertex
@@ -425,7 +436,7 @@ func handleToolTelemetry(cfg config) http.HandlerFunc {
 			ev.Ms = maxTelemetryMs
 		}
 		log := requestLogger(r)
-		if sid := normalizeSessionID(ev.SID); sid != "" && normalizeSessionID(r.Header.Get("X-Session-Id")) == "" {
+		if sid := normalizeSessionID(ev.SID); sid != "" && normalizeSessionID(r.Header.Get(sessionIDHeader)) == "" {
 			log = log.With("sid", sid)
 		}
 		log.Info("page tool invoked",
