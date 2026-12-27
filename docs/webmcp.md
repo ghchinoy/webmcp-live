@@ -30,7 +30,7 @@ actions an agent may take and describes them in language the agents can use. The
 them as functions, and the page runs them with its own code, so it gets the
 same validation, permissions and UI updates as a human click.
 
-|                          | Screen-scraping agent | Back-end MCP server | WebMCP       |
+| Dimension                | Screen-scraping agent | Back-end MCP server | WebMCP       |
 | ------------------------ | --------------------- | ------------------- | ------------ |
 | Where the tool runs      | Simulated UI input    | Server              | The open tab |
 | Sees client-side state   | Only what is rendered | No                  | Yes          |
@@ -124,7 +124,7 @@ back as a `FunctionResponse`.
 
 The page uses one of two paths. The **badge in the header** shows which one:
 
-|                                        | **WebMCP path** (badge: _WebMCP: window.toolManager_ or _WebMCP: document.modelContext_)    | **In-app registry** (badge: _WebMCP unavailable: in-app registry_) |
+| Aspect                                 | **WebMCP path** (badge: _WebMCP: window.toolManager_ or _WebMCP: document.modelContext_)    | **In-app registry** (badge: _WebMCP unavailable: in-app registry_) |
 | -------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
 | When                                   | Chrome 154+ with `#enable-webmcp-testing`, an Origin Trial token, or a PR #416/`window.toolManager` build | Any other browser, or Chrome without the flag/token    |
 | Registration                           | `window.toolManager.registerTool` (PR #416) or `document.modelContext.registerTool` (OT)    | A `Map` inside the page                                |
@@ -314,7 +314,7 @@ undo stays as the backstop.
 
 ## 7. Implementations (December 2026)
 
-|                                 | Chrome 154 (`154.0.8037.x`)                                                     | Chrome 159 Origin Trial (verified flag-off)                                                                                                           | W3C CG Draft (Dec 2026 head, PR #416 & #420)                                                                                |
+| Feature                         | Chrome 154 (`154.0.8037.x`)                                                     | Chrome 159 Origin Trial (verified flag-off)                                                                                                           | W3C CG Draft (Dec 2026 head, PR #416 & #420)                                                                                |
 | ------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | How to enable                   | `chrome://flags/#enable-webmcp-testing`, or an Origin Trial token on the origin | Origin Trial `Origin-Trial` header (no flags required)                                                                                                | Spec head (not yet shipped in stable/beta Chrome)                                                                           |
 | Registration surface            | `document.modelContext.registerTool(...)` (flat descriptor)                     | `document.modelContext.registerTool(...)` (`title`, `outputSchema`, `annotations`)                                                                    | `window.toolManager.registerTool({ name, execute, naturalLanguageProperties: { title, description, inputSchema, ... } })`   |

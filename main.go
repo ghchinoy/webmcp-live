@@ -454,13 +454,15 @@ func newMux(cfg config, images *imageService, live *liveBridge) http.Handler {
 	mux := http.NewServeMux()
 	imgLimit := newIPRateLimiter(0.5, 10, defaultMaxRateLimitEntries)
 	wsLimit := newIPRateLimiter(0.1, 6, defaultMaxRateLimitEntries)
+	configLimit := newIPRateLimiter(2.0, 30, defaultMaxRateLimitEntries)
+	preflightLimit := newIPRateLimiter(4.0, 60, defaultMaxRateLimitEntries)
 	telemetryLimit := newIPRateLimiter(2.0, 30, defaultMaxRateLimitEntries)
 	assetLimit := newIPRateLimiter(1.0, 30, defaultMaxRateLimitEntries)
 	pageLimit := newIPRateLimiter(2.0, 40, defaultMaxRateLimitEntries)
 	static := staticHandler(cfg.distDir)
 
-	preflight := sameOrigin(nil)
-	mux.HandleFunc("GET /api/config", sameOrigin(handleClientConfig(cfg, live)))
+	preflight := preflightLimit.wrapFunc("preflight", sameOrigin(nil))
+	mux.HandleFunc("GET /api/config", configLimit.wrapFunc("config", sameOrigin(handleClientConfig(cfg, live))))
 	mux.HandleFunc("OPTIONS /api/config", preflight)
 	mux.HandleFunc("POST /api/telemetry", telemetryLimit.wrapFunc("telemetry", sameOrigin(handleToolTelemetry(cfg))))
 	mux.HandleFunc("OPTIONS /api/telemetry", preflight)
@@ -502,6 +504,9 @@ func withSecurityHeaders(next http.Handler) http.Handler {
 		h.Set("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Referrer-Policy", "same-origin")
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

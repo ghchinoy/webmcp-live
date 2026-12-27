@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Security, Memory & Session Reliability Hardening (`main.go`, `security.go`, `images.go`, `live.go`, `frontend/src/app.ts`):**
+  - Upgraded `livebridge` (`github.com/ghchinoy/livebridge` & `@ghchinoy/livebridge`) to **`v0.14.0`** (strict canonical & TLS scheme origin validation in `OriginPolicy`, non-blocking `SafeConn.WriteJSON`, FIFO `pageResultLoop`).
+  - Rate-limited `GET /api/config` and `OPTIONS /api/*` preflight routes, truncated logged `Origin`/`Host` values (`128` runes), echoed canonicalized `Access-Control-Allow-Origin`, and added `Strict-Transport-Security` on HTTPS requests.
+  - Enabled `ContextWindowCompression` (`SlidingWindow`) and bounded upstream `liveConnectTimeout` (`15s`) in `live.go`, released decoded base64 `imageRequest` buffers before upstream image calls in `images.go`, and revoked deleted/cleared Blob object URLs in `frontend/src/app.ts`.
+
+### Fixed
+
+- **WCAG 2.2 Accessibility Polish (`frontend/src/app.ts`, `frontend/src/board-thumbs.ts`, `frontend/src/about-view.ts`, `docs/webmcp.md`):**
+  - Added visible `:focus-within` / inverted high-contrast focus rings on file uploads, dark toast buttons, and code copy buttons; raised interactive control border contrast to `--outline` (≥3:1); added `tabindex="0"` to scrollable transcript, tool log, and manual output panes.
+  - Added native playback `controls` and `prefers-reduced-motion` gating on looping stage `<video>` animations; fixed narrow-viewport / 400%-zoom collapse (`min-height: 100dvh`) and long URL wrapping on `/about`.
+  - Moved `<webmcp-about>` inside `<main>` with a skip link, dynamic `document.title`, single `<h1>`, unique table region labels, and non-empty table headers; wired `aria-describedby` on settings/API-key notes, persistent `role="status"` announcements, Clear Board focus management, and `MP4`/`anim` visible-text labels on thumbnails.
+
 ## [0.2.2] - 2026-12-24
 
 ### Added

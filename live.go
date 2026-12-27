@@ -42,9 +42,10 @@ const (
 
 // Durations; variables so tests can shrink them.
 var (
-	toolTimeout      = livebridge.DefaultToolTimeout
-	sessionCap       = livebridge.DefaultSessionCap
-	setupReadTimeout = 10 * time.Second
+	toolTimeout        = livebridge.DefaultToolTimeout
+	sessionCap         = livebridge.DefaultSessionCap
+	setupReadTimeout   = 10 * time.Second
+	liveConnectTimeout = 15 * time.Second
 )
 
 var voicePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
@@ -137,6 +138,9 @@ func (b *liveBridge) buildLiveConfigForBackend(backend, voice string, decls []*g
 		OutputAudioTranscription: &genai.AudioTranscriptionConfig{
 			LanguageCodes: transcriptionCfg.LanguageCodes,
 		},
+		ContextWindowCompression: &genai.ContextWindowCompressionConfig{
+			SlidingWindow: &genai.SlidingWindow{},
+		},
 	}
 	if level := effectiveThinkingLevel(b.model, b.thinkingLevel); level != "" {
 		cfg.ThinkingConfig = &genai.ThinkingConfig{ThinkingLevel: level}
@@ -179,8 +183,8 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 	if !allowOrigin(r) {
 		reqLog.Warn("origin rejected on websocket upgrade",
 			"event", "origin_rejected",
-			"origin", r.Header.Get("Origin"),
-			"host", r.Host,
+			"origin", livebridge.TruncateRunes(r.Header.Get("Origin"), 128),
+			"host", livebridge.TruncateRunes(r.Host, 128),
 		)
 		http.Error(w, "Origin not allowed", http.StatusForbidden)
 		return
@@ -303,7 +307,16 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	resumed := resumptionHandle != ""
 	resumptionFallback := false
-	upstream, err := connector.Connect(ctx, b.model, b.location, cfg)
+	dialUpstream := func(c *genai.LiveConnectConfig) (liveSessionAPI, error) {
+		dialCtx := ctx
+		dialCancel := func() {}
+		if liveConnectTimeout > 0 {
+			dialCtx, dialCancel = context.WithTimeout(ctx, liveConnectTimeout)
+		}
+		defer dialCancel()
+		return connector.Connect(dialCtx, b.model, b.location, c)
+	}
+	upstream, err := dialUpstream(cfg)
 	if err != nil && resumed && ctx.Err() == nil {
 		reqLog.Warn("resumed Gemini Live connect failed; retrying fresh session",
 			"event", "live_resume_fallback",
@@ -315,7 +328,7 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 		resumed = false
 		resumptionFallback = true
 		cfg = b.buildLiveConfigForBackend(backend, voice, decls, "", setup.GoogleSearch)
-		upstream, err = connector.Connect(ctx, b.model, b.location, cfg)
+		upstream, err = dialUpstream(cfg)
 	}
 	if err != nil {
 		reason := classifyUpstreamFailure(err)

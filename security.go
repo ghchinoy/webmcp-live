@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -55,25 +56,38 @@ func allowOrigin(r *http.Request) bool {
 	return originPolicy.Allows(r)
 }
 
+// canonicalOrigin parses raw as a strict HTTP(S) origin with no userinfo,
+// path, query, or fragment and returns its canonical lowercase scheme://host.
+func canonicalOrigin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	if u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), true
+}
+
 // sameOrigin validates the request origin against originPolicy, rejecting
 // disallowed origins with 403 Forbidden (without CORS headers). For allowed
-// requests carrying a non-empty Origin header it emits CORS response headers
-// and overrides Cross-Origin-Resource-Policy to cross-origin so browsers can
-// read the response body. OPTIONS preflight requests are answered directly
-// with 204 No Content.
+// requests carrying a non-empty Origin header it emits canonical CORS response
+// headers and overrides Cross-Origin-Resource-Policy to cross-origin so
+// browsers can read the response body. OPTIONS preflight requests are answered
+// directly with 204 No Content.
 func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("Vary", "Origin")
 		if !allowOrigin(r) {
 			requestLogger(r).Warn("origin rejected",
 				"event", "origin_rejected",
-				"origin", r.Header.Get("Origin"),
-				"host", r.Host,
+				"origin", livebridge.TruncateRunes(r.Header.Get("Origin"), 128),
+				"host", livebridge.TruncateRunes(r.Host, 128),
 			)
 			http.Error(w, "Origin not allowed", http.StatusForbidden)
 			return
 		}
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if origin, ok := canonicalOrigin(r.Header.Get("Origin")); ok {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 		}

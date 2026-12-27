@@ -148,7 +148,12 @@ func (s *imageService) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		parts = append(parts, &genai.Part{InlineData: &genai.Blob{MIMEType: mimeType, Data: data}})
 	}
 	parts = append(parts, &genai.Part{Text: prompt})
-	s.respond(w, r, req, parts)
+	quality, opts := req.Quality, imageGenerateOptions{
+		AspectRatio:      req.AspectRatio,
+		GroundWithSearch: req.GroundWithSearch,
+	}
+	req = imageRequest{} // release decoded base64 strings before upstream model wait
+	s.respond(w, r, quality, opts, parts)
 }
 
 func (s *imageService) handleEdit(w http.ResponseWriter, r *http.Request) {
@@ -181,7 +186,12 @@ func (s *imageService) handleEdit(w http.ResponseWriter, r *http.Request) {
 		parts = append(parts, &genai.Part{InlineData: &genai.Blob{MIMEType: refMime, Data: refData}})
 	}
 	parts = append(parts, &genai.Part{Text: instruction})
-	s.respond(w, r, req, parts)
+	quality, opts := req.Quality, imageGenerateOptions{
+		AspectRatio:      req.AspectRatio,
+		GroundWithSearch: req.GroundWithSearch,
+	}
+	req = imageRequest{} // release decoded base64 strings before upstream model wait
+	s.respond(w, r, quality, opts, parts)
 }
 
 func decodeImageRequest(w http.ResponseWriter, r *http.Request) (imageRequest, bool) {
@@ -215,7 +225,7 @@ func decodeImageRequest(w http.ResponseWriter, r *http.Request) (imageRequest, b
 	return req, true
 }
 
-func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req imageRequest, parts []*genai.Part) {
+func (s *imageService) respond(w http.ResponseWriter, r *http.Request, quality string, opts imageGenerateOptions, parts []*genai.Part) {
 	reqLog := requestLogger(r)
 	w.Header().Set("Cache-Control", "no-store")
 	clientKey := strings.TrimSpace(r.Header.Get(apiKeyHeader))
@@ -230,14 +240,10 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 		return
 	}
 
-	model := s.modelFor(req.Quality)
+	model := s.modelFor(quality)
 	ctx, cancel := context.WithTimeout(r.Context(), imageCallTimeout)
 	defer cancel()
 	start := time.Now()
-	opts := imageGenerateOptions{
-		AspectRatio:      req.AspectRatio,
-		GroundWithSearch: req.GroundWithSearch,
-	}
 
 	var (
 		res imageGenerateResult
@@ -247,19 +253,19 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 		res, err = s.generateWithOpts(ctx, clientKey, model, parts, opts)
 	} else if clientKey != "" {
 		if s.generateForKey != nil {
-			res.Blob, err = s.generateForKey(ctx, clientKey, model, parts, req.AspectRatio)
+			res.Blob, err = s.generateForKey(ctx, clientKey, model, parts, opts.AspectRatio)
 		} else {
 			res, err = s.callModelWithPool(ctx, livebridge.NewGeminiAPIClientPool(clientKey, ""), model, parts, opts)
 		}
 	} else if s.generate != nil {
-		res.Blob, err = s.generate(ctx, model, parts, req.AspectRatio)
+		res.Blob, err = s.generate(ctx, model, parts, opts.AspectRatio)
 	} else {
 		res, err = s.callModelWithPool(ctx, s.clients, model, parts, opts)
 	}
 	if err != nil {
 		safeErr := redactSecret(err.Error(), clientKey, s.serverAPIKey)
 		reason := classifyUpstreamFailure(err)
-		reqLog.Warn("image call failed", "event", "image_call_failed", "reason", reason, "model", model, "clientKeyProvided", clientKey != "", "searchRequested", req.GroundWithSearch, "err", safeErr)
+		reqLog.Warn("image call failed", "event", "image_call_failed", "reason", reason, "model", model, "clientKeyProvided", clientKey != "", "searchRequested", opts.GroundWithSearch, "err", safeErr)
 		if reason == "invalid_api_key" {
 			http.Error(w, "Invalid or expired Gemini API key. Update your key in API key settings.", http.StatusUnauthorized)
 			return
@@ -271,11 +277,11 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 	reqLog.Info("image generated",
 		"event", "image_generated",
 		"model", model,
-		"quality", req.Quality,
+		"quality", quality,
 		"bytes", len(res.Blob.Data),
 		"millis", millis,
 		"clientKeyProvided", clientKey != "",
-		"searchRequested", req.GroundWithSearch,
+		"searchRequested", opts.GroundWithSearch,
 		"grounded", res.Grounded,
 		"groundingChunks", res.GroundingChunks,
 	)
@@ -284,7 +290,7 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, req image
 		MIMEType: res.Blob.MIMEType,
 		Data:     base64.StdEncoding.EncodeToString(res.Blob.Data),
 		Model:    model,
-		Quality:  req.Quality,
+		Quality:  quality,
 		Millis:   millis,
 		Grounded: res.Grounded,
 	})

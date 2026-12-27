@@ -1556,4 +1556,65 @@ func TestStructuredTelemetryAdditions(t *testing.T) {
 			t.Errorf("classifyUpstreamFailure(503) = %q", got)
 		}
 	})
+
+	t.Run("config_and_preflight_rate_limits_hsts_and_truncated_origin_logs", func(t *testing.T) {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		defer slog.SetDefault(prev)
+
+		h := newMux(
+			config{distDir: t.TempDir(), authMode: authModeBYOK, liveModel: "gemini-live-1"},
+			&imageService{authMode: authModeBYOK, allowClientKey: true},
+			&liveBridge{authMode: authModeBYOK, allowClientKey: true, backend: backendGeminiAPI, model: "gemini-live-1"},
+		)
+
+		// HTTPS proxy header emits HSTS and rejects plaintext http:// same-host Origin.
+		reqTLS := httptest.NewRequest(http.MethodGet, "http://example.test/api/config", nil)
+		reqTLS.Header.Set("X-Forwarded-Proto", "https")
+		reqTLS.Header.Set("Origin", "http://example.test")
+		wTLS := httptest.NewRecorder()
+		h.ServeHTTP(wTLS, reqTLS)
+		if wTLS.Code != http.StatusForbidden {
+			t.Fatalf("http origin on https request status = %d, want 403", wTLS.Code)
+		}
+		if got := wTLS.Header().Get("Strict-Transport-Security"); !strings.Contains(got, "max-age=") {
+			t.Errorf("Strict-Transport-Security = %q, want max-age", got)
+		}
+
+		// Oversized hostile Origin header is truncated in warning logs.
+		buf.Reset()
+		hugeOrigin := "https://" + strings.Repeat("a", 500) + ".evil"
+		reqHuge := httptest.NewRequest(http.MethodOptions, "http://example.test/api/config", nil)
+		reqHuge.Header.Set("Origin", hugeOrigin)
+		reqHuge.RemoteAddr = "198.51.100.91:1234"
+		wHuge := httptest.NewRecorder()
+		h.ServeHTTP(wHuge, reqHuge)
+		if wHuge.Code != http.StatusForbidden {
+			t.Fatalf("huge origin status = %d, want 403", wHuge.Code)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v", err)
+		}
+		if loggedOrigin, _ := entry["origin"].(string); len(loggedOrigin) > 140 {
+			t.Errorf("logged origin length = %d, want truncated <= 140", len(loggedOrigin))
+		}
+
+		// Single IP flooding GET /api/config hits 429 rate limit.
+		got429 := false
+		for i := 0; i < 40; i++ {
+			req := httptest.NewRequest(http.MethodGet, "http://example.test/api/config", nil)
+			req.RemoteAddr = "198.51.100.92:1234"
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if w.Code == http.StatusTooManyRequests {
+				got429 = true
+				break
+			}
+		}
+		if !got429 {
+			t.Error("expected GET /api/config flood from single IP to return 429")
+		}
+	})
 }

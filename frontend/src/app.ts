@@ -247,7 +247,9 @@ export class WebmcpLab extends LitElement {
   @state() private showApiKeyPanel = false;
   @state() private revealApiKey = false;
   @state() private apiKeyNotice = '';
+  @state() private statusAnnouncement = '';
   @state() private listedToolsCount: number | null = null;
+  private clearTriggerEl: HTMLElement | null = null;
 
   readonly board = new Board();
   readonly keyStore = new ApiKeyStore();
@@ -281,6 +283,7 @@ export class WebmcpLab extends LitElement {
       this.assets = this.board.list();
       if (this.selectedId !== this.board.selectedId) this.redoError = '';
       this.selectedId = this.board.selectedId;
+      this.pruneUnusedUrls();
     });
     this.host.addEventListener(
       'running',
@@ -356,6 +359,7 @@ export class WebmcpLab extends LitElement {
     });
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('keydown', this.onUndoKey);
+    this.syncDocumentTitle();
     this.board.addEventListener('removed', (e) =>
       this.offerUndo(e as RemovedEvent),
     );
@@ -375,6 +379,20 @@ export class WebmcpLab extends LitElement {
   }
 
   protected override updated(changed: PropertyValues): void {
+    if (changed.has('view')) {
+      this.syncDocumentTitle();
+    }
+    if (changed.has('confirmClear')) {
+      if (this.confirmClear) {
+        const cancelBtn = this.renderRoot.querySelector<HTMLButtonElement>(
+          '.confirm .confirm-cancel',
+        );
+        cancelBtn?.focus();
+      } else if (this.clearTriggerEl?.isConnected) {
+        this.clearTriggerEl.focus();
+        this.clearTriggerEl = null;
+      }
+    }
     if (changed.has('pendingUpload')) {
       const dlg = this.renderRoot.querySelector<HTMLDialogElement>(
         'dialog.upload-prompt',
@@ -482,6 +500,7 @@ export class WebmcpLab extends LitElement {
     this.apiKeyDraft = cleaned;
     this.revealApiKey = false;
     this.apiKeyNotice = 'Saved to browser IndexedDB.';
+    this.announce('Gemini API key saved to browser IndexedDB.');
     this.showApiKeyPanel = false;
     if (
       this.live.errorCode === 'invalid_api_key' ||
@@ -499,6 +518,7 @@ export class WebmcpLab extends LitElement {
     this.apiKeyDraft = '';
     this.revealApiKey = false;
     this.apiKeyNotice = 'Removed key from IndexedDB.';
+    this.announce('Removed Gemini API key from IndexedDB.');
     if (this.serverConfig?.requiresClientKey) {
       this.showApiKeyPanel = true;
     }
@@ -521,7 +541,10 @@ export class WebmcpLab extends LitElement {
     clearTimeout(this.undoTimer);
     if (!this.undo || this.undoPaused) return;
     this.undoTimer = window.setTimeout(() => {
-      if (!this.undoPaused) this.undo = null;
+      if (!this.undoPaused) {
+        this.undo = null;
+        this.pruneUnusedUrls();
+      }
     }, 6000);
   }
 
@@ -539,6 +562,7 @@ export class WebmcpLab extends LitElement {
     clearTimeout(this.undoTimer);
     this.undoPaused = false;
     this.undo = null;
+    this.pruneUnusedUrls();
   }
 
   private async undoDelete(): Promise<void> {
@@ -634,13 +658,40 @@ export class WebmcpLab extends LitElement {
     return this.confirmClear
       ? html`<span class="confirm" role="group" aria-label="Confirm clearing the board">
           <span>Delete ${n} asset${n === 1 ? '' : 's'}?</span>
-          <button class="danger" @click=${() => {
+          <button type="button" class="danger" @click=${() => {
             this.confirmClear = false;
+            this.clearTriggerEl = null;
             void this.board.clear();
           }}>Delete</button>
-          <button @click=${() => (this.confirmClear = false)}>Cancel</button>
+          <button type="button" class="confirm-cancel" @click=${() => {
+            this.confirmClear = false;
+          }}>Cancel</button>
         </span>`
-      : html`<button class="quiet" @click=${() => (this.confirmClear = true)}>Clear board</button>`;
+      : html`<button type="button" class="quiet" @click=${(e: Event) => {
+          this.clearTriggerEl = e.currentTarget as HTMLElement;
+          this.confirmClear = true;
+        }}>Clear board</button>`;
+  }
+
+  private syncDocumentTitle(): void {
+    document.title =
+      this.view === 'about'
+        ? 'What is WebMCP? — WebMCP × Gemini Live'
+        : 'WebMCP × Gemini Live';
+  }
+
+  private announce(message: string): void {
+    // Reset before assigning so repeated identical notices re-announce.
+    this.statusAnnouncement = '';
+    queueMicrotask(() => {
+      this.statusAnnouncement = message;
+    });
+  }
+
+  private skipToMain(e: Event): void {
+    e.preventDefault();
+    const main = this.renderRoot.querySelector<HTMLElement>('#main-content');
+    main?.focus();
   }
 
   private onPop = () => {
@@ -669,6 +720,19 @@ export class WebmcpLab extends LitElement {
     return u;
   }
 
+  private pruneUnusedUrls(): void {
+    const keep = new Set(this.assets.map((a) => a.id));
+    if (this.undo) {
+      for (const a of this.undo.assets) keep.add(a.id);
+    }
+    for (const [id, u] of this.urls) {
+      if (!keep.has(id)) {
+        URL.revokeObjectURL(u);
+        this.urls.delete(id);
+      }
+    }
+  }
+
   private async toggleGroup(group: string, on: boolean): Promise<void> {
     const names = TOOL_GROUPS[group];
     if (on)
@@ -695,7 +759,13 @@ export class WebmcpLab extends LitElement {
       args,
       new AbortController().signal,
     );
-    this.manualOut = `${Math.round(performance.now() - started)} ms\n${JSON.stringify(r, null, 2)}`;
+    const ms = Math.round(performance.now() - started);
+    this.manualOut = `${ms} ms\n${JSON.stringify(r, null, 2)}`;
+    this.announce(
+      r.error
+        ? `${this.manualTool} failed: ${String(r.error)}`
+        : `${this.manualTool} finished in ${ms} milliseconds.`,
+    );
   }
 
   private pickFiles(prompt?: string, signal?: AbortSignal): Promise<File[]> {
@@ -813,13 +883,14 @@ export class WebmcpLab extends LitElement {
     const live = this.live;
     const isTaskActive = this.running.length > 0 || this.redoing;
     return html`
+      <a class="skip-link" href="#main-content" @click=${(e: Event) => this.skipToMain(e)}>Skip to main content</a>
       <header>
         <a
           class="brand"
           href="/"
           title=${this.serverConfig?.version ? `WebMCP × Gemini Live ${this.serverConfig.version}${this.serverConfig.commit ? ` (${this.serverConfig.commit})` : ''}` : 'WebMCP × Gemini Live'}
           @click=${(e: Event) => this.go(e, '/')}
-        ><h1>WebMCP × Gemini Live</h1></a>
+        >${this.view === 'lab' ? html`<h1>WebMCP × Gemini Live</h1>` : html`<span class="brand-title">WebMCP × Gemini Live</span>`}</a>
         <a
           class="badge ${this.host.mode}"
           href="/about#4-this-app-the-webmcp-path-vs-the-in-app-registry"
@@ -874,6 +945,7 @@ export class WebmcpLab extends LitElement {
                     autocomplete="off"
                     spellcheck="false"
                     placeholder="AIza…"
+                    aria-describedby="api-key-storage-hint api-key-scope-hint"
                     .value=${this.apiKeyDraft}
                     @input=${(e: Event) => {
                       this.apiKeyDraft = (e.target as HTMLInputElement).value;
@@ -890,10 +962,10 @@ export class WebmcpLab extends LitElement {
                       : nothing
                   }
                 </div>
-                <p class="key-hint">
+                <p id="api-key-storage-hint" class="key-hint">
                   <strong>Never stored, cached, or logged on this server.</strong> Saved only in this browser's IndexedDB (<code>webmcp-live-keys</code>) and forwarded ephemerally over TLS to Google's Gemini API (<code>generativelanguage.googleapis.com</code>) for each request or voice session, then discarded immediately.
                 </p>
-                <p class="key-hint">
+                <p id="api-key-scope-hint" class="key-hint">
                   15 of 17 local board &amp; <code>ffmpeg.wasm</code> tools work with no key; an API key is only needed for voice sessions and AI image generation/editing. You can clear it here anytime or create/revoke a dedicated key in <a href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
                   ${this.apiKeyNotice ? html` <strong>${this.apiKeyNotice}</strong>` : nothing}
                 </p>
@@ -928,9 +1000,9 @@ export class WebmcpLab extends LitElement {
           </p>`
           : nothing
       }
-      ${this.view === 'about' ? html`<webmcp-about></webmcp-about>` : nothing}
-      <main ?hidden=${this.view !== 'lab'}>
-        <section class="board" aria-label="Board">
+      <main id="main-content" tabindex="-1" class=${this.view === 'about' ? 'about-main' : ''}>
+        ${this.view === 'about' ? html`<webmcp-about></webmcp-about>` : nothing}
+        <section class="board" aria-label="Board" ?hidden=${this.view !== 'lab'}>
           <div
             class="stage ${this.dragOver ? 'drag-over' : ''}"
             @dragover=${this.onStageDragOver}
@@ -976,7 +1048,16 @@ export class WebmcpLab extends LitElement {
                 ? html`${
                     isAnimation(sel.mimeType) &&
                     sel.mimeType.startsWith('video/')
-                      ? html`<video class="stage-media" src=${this.url(sel)} autoplay loop muted playsinline></video>`
+                      ? html`<video
+                          class="stage-media"
+                          src=${this.url(sel)}
+                          controls
+                          ?autoplay=${!matchMedia('(prefers-reduced-motion: reduce)').matches}
+                          loop
+                          muted
+                          playsinline
+                          aria-label=${sel.prompt ?? sel.name}
+                        ></video>`
                       : html`<img class="stage-media" src=${this.url(sel)} alt=${sel.prompt ?? sel.name} />`
                   }
                   <p class="caption">
@@ -1018,8 +1099,8 @@ export class WebmcpLab extends LitElement {
             </label>
           </div>
         </section>
-        <aside>
-          <section class="transcript" aria-label="Conversation" aria-live="polite">
+        <aside ?hidden=${this.view !== 'lab'}>
+          <section class="transcript" tabindex="0" aria-label="Conversation" aria-live="polite">
             ${live.transcript.length === 0 ? html`<p class="hint">Try: "Make a poster of a lighthouse at dusk, then add the title Harbor Nights."</p>` : nothing}
             ${live.transcript.map((l) => html`<p class=${l.role} dir="auto">${renderProseWithBdi(l.text)}</p>`)}
           </section>
@@ -1039,7 +1120,7 @@ export class WebmcpLab extends LitElement {
           <div class="segmented-list" role="group" aria-label="Inspector panels">
             <details open>
               <summary><span>Tool calls</span>${renderChevron()}</summary>
-              <ol class="log">
+              <ol class="log" tabindex="0" aria-label="Tool call log">
                 ${live.log
                   .toReversed()
                   .slice(0, 60)
@@ -1063,6 +1144,7 @@ export class WebmcpLab extends LitElement {
                 <label>
                   <input
                     type="checkbox"
+                    aria-describedby="google-search-note"
                     .checked=${this.settings.googleSearch}
                     @change=${(e: Event) => {
                       const on = (e.target as HTMLInputElement).checked;
@@ -1072,12 +1154,13 @@ export class WebmcpLab extends LitElement {
                   />
                   Google Search for Live voice
                 </label>
-                <span class="setting-note">
+                <span id="google-search-note" class="setting-note">
                   Lets the voice assistant look up current facts via Google Search (applies on the next voice session; uses Search quota).
                 </span>
                 <label>
                   <input
                     type="checkbox"
+                    aria-describedby="image-search-note"
                     .checked=${this.settings.imageSearchGrounding}
                     @change=${(e: Event) => {
                       const on = (e.target as HTMLInputElement).checked;
@@ -1086,7 +1169,7 @@ export class WebmcpLab extends LitElement {
                   />
                   Web &amp; Image Search for image generation &amp; edits
                 </label>
-                <span class="setting-note">
+                <span id="image-search-note" class="setting-note">
                   Lets Nano Banana fetch real-world web and visual references (adds ~5–10 s and uses Search quota).
                 </span>
               </fieldset>
@@ -1094,6 +1177,7 @@ export class WebmcpLab extends LitElement {
                 <span>Voice</span>
                 <select
                   aria-label="Voice"
+                  aria-describedby=${live.state === 'live' || live.state === 'connecting' ? 'voice-session-note' : nothing}
                   .value=${this.settings.voice}
                   @change=${(e: Event) => {
                     const v = (e.target as HTMLSelectElement).value;
@@ -1111,7 +1195,7 @@ export class WebmcpLab extends LitElement {
                 </select>
                 ${
                   live.state === 'live' || live.state === 'connecting'
-                    ? html`<span class="setting-note">Applies on the next voice session.</span>`
+                    ? html`<span id="voice-session-note" class="setting-note">Applies on the next voice session.</span>`
                     : nothing
                 }
               </label>
@@ -1133,8 +1217,12 @@ export class WebmcpLab extends LitElement {
                 )}
               </fieldset>
               <button
+                type="button"
                 ?disabled=${!this.assets.length}
-                @click=${() => (this.confirmClear = true)}
+                @click=${(e: Event) => {
+                  this.clearTriggerEl = e.currentTarget as HTMLElement;
+                  this.confirmClear = true;
+                }}
               >
                 Clear board…
               </button>
@@ -1147,13 +1235,13 @@ export class WebmcpLab extends LitElement {
               </select>
               <textarea rows="3" .value=${this.manualArgs} @input=${(e: Event) => (this.manualArgs = (e.target as HTMLTextAreaElement).value)} aria-label="Arguments (JSON)"></textarea>
               <button @click=${() => void this.runManual()}>Run</button>
-              ${this.manualOut ? html`<pre>${this.manualOut}</pre>` : nothing}
+              ${this.manualOut ? html`<pre tabindex="0" aria-label="Tool output">${this.manualOut}</pre>` : nothing}
             </details>
           </div>
         </aside>
       </main>
       <div class="toast-region" role="region" aria-label="Notifications">
-        <div role="status" aria-live="polite" class="sr">${this.undo ? `${this.undo.label}. Undo available.` : ''}</div>
+        <div role="status" aria-live="polite" class="sr">${this.undo ? `${this.undo.label}. Undo available.` : this.statusAnnouncement}</div>
         ${
           this.undo
             ? html`<div
@@ -1231,9 +1319,22 @@ export class WebmcpLab extends LitElement {
     :host { display: flex; flex-direction: column; height: 100vh; font: 14px/20px var(--font); color: var(--on-surface); background: var(--surface); }
     [hidden] { display: none !important; }
     .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .skip-link {
+      position: absolute;
+      left: 8px;
+      top: -48px;
+      z-index: 20;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: var(--primary);
+      color: var(--on-primary);
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .skip-link:focus { top: 8px; }
     header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: var(--surface-bright); box-shadow: var(--shadow-1); position: relative; z-index: 1; flex-wrap: wrap; }
     .brand { color: inherit; text-decoration: none; }
-    h1 { font-family: var(--font-display); font-size: 16px; line-height: 24px; font-weight: 600; margin: 0; }
+    h1, .brand-title { display: block; font-family: var(--font-display); font-size: 16px; line-height: 24px; font-weight: 600; margin: 0; }
     .spacer { flex: 1; }
     .badge { font-size: 12px; font-weight: 500; padding: 3px 10px; border-radius: 999px; background: var(--warn-container); color: var(--on-warn-container); text-decoration: none; transition: opacity var(--duration-fast) var(--easing-standard); }
     .badge.webmcp { background: var(--ok-container); color: var(--on-ok-container); }
@@ -1269,12 +1370,12 @@ export class WebmcpLab extends LitElement {
       outline-offset: -1px;
     }
 
-    a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, .upload:focus-within { outline: var(--focus); outline-offset: 2px; }
+    a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, .upload:focus-within, .empty-upload:focus-within, .upload-cta:focus-within, .transcript:focus-visible, .log:focus-visible, pre:focus-visible { outline: var(--focus); outline-offset: 2px; border-radius: var(--radius-xs); }
     button {
       font: inherit;
       padding: 6px 14px;
       border-radius: 999px;
-      border: 1px solid var(--outline-variant);
+      border: 1px solid var(--outline);
       background: var(--surface-bright);
       color: var(--on-surface);
       cursor: pointer;
@@ -1296,18 +1397,19 @@ export class WebmcpLab extends LitElement {
     .key-panel label { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; font-size: 13px; }
     .key-meta { color: var(--on-surface-variant); font-size: 12px; }
     .key-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    .key-row input { flex: 1; min-width: 240px; font: 13px/18px var(--font-mono, monospace); padding: 6px 10px; border-radius: var(--radius-s); border: 1px solid var(--outline-variant); background: var(--surface-bright); color: var(--on-surface); }
+    .key-row input { flex: 1; min-width: 200px; font: 13px/18px var(--font-mono, monospace); padding: 6px 10px; border-radius: var(--radius-s); border: 1px solid var(--outline); background: var(--surface-bright); color: var(--on-surface); }
     .key-hint { margin: 0; font-size: 12px; color: var(--on-surface-variant); }
     .key-hint a { color: var(--primary); text-underline-offset: 2px; }
     .setting-row { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; }
-    .setting-row select { font: inherit; padding: 6px 8px; border-radius: var(--radius-s); border: 1px solid var(--outline-variant); background: var(--surface-bright); color: var(--on-surface); }
+    .setting-row select { font: inherit; padding: 6px 8px; border-radius: var(--radius-s); border: 1px solid var(--outline); background: var(--surface-bright); color: var(--on-surface); }
     .setting-note { font-size: 11px; color: var(--on-surface-variant); }
-    webmcp-about { flex: 1; min-height: 0; }
+    webmcp-about { flex: 1; min-height: 0; width: 100%; }
     .diag { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12px; margin: 10px 0; }
     .diag dt { color: var(--on-surface-variant); }
     .diag dd { margin: 0; word-break: break-word; }
     .diag .bad { color: var(--danger); }
-    main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 392px; }
+    main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 392px; outline: none; }
+    main.about-main { display: flex; }
     .board { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 16px; gap: 12px; }
 
     /* Stage with Luminous 0.18 ambient media backdrop and task glow */
@@ -1494,10 +1596,11 @@ export class WebmcpLab extends LitElement {
     .toast { display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 18px; border-radius: 999px; background: var(--on-surface); color: var(--surface); box-shadow: var(--shadow-2); }
     .toast button { border: 0; background: transparent; color: var(--primary-container); font-weight: 600; }
     .toast button:hover { background: rgba(127, 127, 127, 0.2); }
+    .toast button:focus-visible { outline: 3px solid var(--surface); outline-offset: 2px; }
     .toast .toast-close { color: var(--surface); padding: 4px 8px; line-height: 1; }
     .strip { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .strip board-thumbs { flex: 1; }
-    .upload { flex: 0 0 auto; width: 72px; height: 72px; border-radius: var(--radius-m); display: flex; align-items: center; justify-content: center; font-size: 28px; color: var(--on-surface-variant); cursor: pointer; background: var(--surface-container); box-shadow: inset 0 0 0 1px var(--outline-variant); transition: transform var(--duration-fast) var(--easing-standard); }
+    .upload { flex: 0 0 auto; width: 72px; height: 72px; border-radius: var(--radius-m); display: flex; align-items: center; justify-content: center; font-size: 28px; color: var(--on-surface-variant); cursor: pointer; background: var(--surface-container); box-shadow: inset 0 0 0 1px var(--outline); transition: transform var(--duration-fast) var(--easing-standard); }
     .upload:hover { background: var(--surface-container-high); transform: translateY(-1px); }
     .upload input { position: absolute; opacity: 0; width: 1px; height: 1px; }
     aside { display: flex; flex-direction: column; min-height: 0; background: var(--surface-bright); box-shadow: var(--shadow-1); overflow-y: auto; }
@@ -1507,7 +1610,7 @@ export class WebmcpLab extends LitElement {
     .transcript .model { background: var(--surface-container); }
     .hint { color: var(--on-surface-variant); }
     form { padding: 0 12px 12px; }
-    form input, textarea, select { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border: 1px solid var(--outline-variant); border-radius: var(--radius-s); background: var(--surface-bright); color: var(--on-surface); }
+    form input, textarea, select { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border: 1px solid var(--outline); border-radius: var(--radius-s); background: var(--surface-bright); color: var(--on-surface); }
 
     /* Luminous 0.18 SegmentedList + vertical-flip Chevron disclosures */
     .segmented-list {
@@ -1569,7 +1672,10 @@ export class WebmcpLab extends LitElement {
     .log .cancel { color: var(--on-warn-container); }
     pre { white-space: pre-wrap; font: 12px/1.4 var(--font-mono); background: var(--surface-bright); padding: 8px; border-radius: var(--radius-s); max-height: 240px; overflow: auto; }
     @media (max-width: 800px) {
-      main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
+      :host { height: auto; min-height: 100dvh; }
+      main { grid-template-columns: 1fr; grid-template-rows: auto auto; }
+      .stage { min-height: 240px; }
+      aside { overflow-y: visible; }
       header nav a { padding: 5px 10px; }
     }
   `;

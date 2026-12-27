@@ -38,6 +38,7 @@ export class MarkdownDoc extends LitElement {
   @property({ attribute: false }) doc: MarkdownDocData = { html: '', toc: [] };
   @property({ attribute: 'toc-title' }) tocTitle = 'On this page';
   @state() private active = '';
+  @state() private liveStatus = '';
   private observer: IntersectionObserver | null = null;
   private themeObserver: MutationObserver | null = null;
 
@@ -83,6 +84,10 @@ export class MarkdownDoc extends LitElement {
           ?.writeText(pre.querySelector('code')?.textContent ?? '')
           .then(() => {
             btn.textContent = 'Copied';
+            this.liveStatus = '';
+            queueMicrotask(() => {
+              this.liveStatus = 'Code copied to clipboard.';
+            });
             setTimeout(() => (btn.textContent = 'Copy'), 1500);
           });
       });
@@ -94,13 +99,27 @@ export class MarkdownDoc extends LitElement {
       pre.tabIndex = 0;
       pre.setAttribute('aria-label', 'Code example');
     }
+    let tableIndex = 0;
     for (const table of this.renderRoot.querySelectorAll('article table')) {
       if (table.parentElement?.classList.contains('table')) continue;
+      tableIndex++;
+      let heading = '';
+      let prev: Element | null = table.previousElementSibling;
+      while (prev) {
+        if (/^H[1-6]$/.test(prev.tagName)) {
+          heading = prev.textContent?.trim() ?? '';
+          break;
+        }
+        prev = prev.previousElementSibling;
+      }
       const wrap = document.createElement('div');
       wrap.className = 'table';
       wrap.tabIndex = 0;
       wrap.setAttribute('role', 'region');
-      wrap.setAttribute('aria-label', 'Table');
+      wrap.setAttribute(
+        'aria-label',
+        heading ? `${heading} table (${tableIndex})` : `Table ${tableIndex}`,
+      );
       table.replaceWith(wrap);
       wrap.append(table);
     }
@@ -177,11 +196,13 @@ export class MarkdownDoc extends LitElement {
           : nothing
       }
       <article>${unsafeHTML(bodyHtml)}</article>
+      <span class="sr" role="status" aria-live="polite">${this.liveStatus}</span>
     </div>`;
   }
 
   static override styles = css`
     :host { display: block; height: 100%; overflow-y: auto; background: var(--surface); color: var(--on-surface); scroll-padding-top: 16px; }
+    .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
     .layout { display: grid; grid-template-columns: 240px minmax(0, 72ch); gap: 48px; justify-content: center; padding: 32px 24px 96px; }
     nav { position: sticky; top: 24px; align-self: start; max-height: calc(100vh - 120px); overflow-y: auto; font-size: 13px; line-height: 18px; }
     .nav-title { margin: 0 0 8px; font-weight: 600; color: var(--on-surface-variant); text-transform: uppercase; letter-spacing: 0.06em; font-size: 11px; }
@@ -204,8 +225,9 @@ export class MarkdownDoc extends LitElement {
     h3 { font-size: 18px; line-height: 24px; font-weight: 600; margin: 32px 0 8px; }
     p, ul, ol { margin: 0 0 16px; }
     li { margin: 4px 0; }
-    a { color: var(--primary); text-underline-offset: 2px; }
+    a { color: var(--primary); text-underline-offset: 2px; overflow-wrap: anywhere; }
     a:focus-visible, button:focus-visible, pre:focus-visible, .table:focus-visible { outline: var(--focus); outline-offset: 2px; border-radius: 4px; }
+    .copy:focus-visible { outline: 3px solid var(--code-fg); outline-offset: 2px; }
     strong { font-weight: 600; }
     blockquote {
       margin: 0 0 24px;
@@ -217,7 +239,7 @@ export class MarkdownDoc extends LitElement {
     blockquote p:first-child { font-size: 20px; line-height: 28px; margin-bottom: 12px; }
     blockquote ul { margin: 0; padding-left: 20px; }
     blockquote > :last-child { margin-bottom: 0; }
-    :not(pre) > code { font: 0.9em var(--font-mono); padding: 1px 6px; border-radius: 6px; background: var(--surface-container-high); }
+    :not(pre) > code { font: 0.9em var(--font-mono); padding: 1px 6px; border-radius: 6px; background: var(--surface-container-high); overflow-wrap: anywhere; }
     .code { position: relative; margin: 0 0 20px; }
     pre {
       margin: 0;

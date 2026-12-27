@@ -303,6 +303,9 @@ func TestBuildLiveConfig_VertexVsGemini4V1Beta(t *testing.T) {
 	if gLive1.SessionResumption == nil {
 		t.Error("gemini-live-1 v1beta SessionResumption = nil, want non-nil")
 	}
+	if gLive1.ContextWindowCompression == nil || gLive1.ContextWindowCompression.SlidingWindow == nil {
+		t.Errorf("gemini-live-1 ContextWindowCompression = %+v, want SlidingWindow", gLive1.ContextWindowCompression)
+	}
 	if len(gLive1.Tools) != 1 || gLive1.Tools[0].GoogleSearch != nil || len(gLive1.Tools[0].FunctionDeclarations) != 1 {
 		t.Errorf("gemini-live-1 default Tools = %+v, want only FunctionDeclarations", gLive1.Tools)
 	}

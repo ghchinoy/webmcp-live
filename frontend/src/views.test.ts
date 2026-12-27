@@ -422,4 +422,94 @@ describe('Luminous 0.15–0.19 patterns in webmcp-lab', () => {
     el.remove();
     localStorage.removeItem('webmcp-live.settings');
   });
+
+  it('includes visible MP4/anim text in thumbnail accessible names (WCAG 2.5.3)', async () => {
+    const el = document.createElement('board-thumbs') as BoardThumbs;
+    el.assets = [
+      { ...fake(0), name: 'clip', mimeType: 'video/mp4' },
+      { ...fake(1), name: 'loop', mimeType: 'image/gif' },
+      fake(2),
+    ];
+    el.selectedId = 'a0';
+    document.body.append(el);
+    await el.updateComplete;
+    const labels = [
+      ...el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.thumb'),
+    ].map((b) => b.getAttribute('aria-label'));
+    expect(labels).toEqual(['clip (MP4 anim)', 'loop (anim)', 'asset 2']);
+  });
+
+  it('enforces landmarks, keyboard-scrollable panes, aria-describedby notes, and revokes deleted Blob URLs', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+    const el = document.createElement('webmcp-lab') as WebmcpLab;
+    document.body.append(el);
+    await el.updateComplete;
+    const root = el.shadowRoot!;
+
+    // Skip link, single main landmark, keyboard-focusable output regions, aria-describedby on settings.
+    expect(
+      root.querySelector('a.skip-link[href="#main-content"]'),
+    ).not.toBeNull();
+    expect(root.querySelector('main#main-content')).not.toBeNull();
+    expect(root.querySelector('.transcript')?.getAttribute('tabindex')).toBe(
+      '0',
+    );
+    expect(root.querySelector('.log')?.getAttribute('tabindex')).toBe('0');
+    expect(
+      root
+        .querySelector('input[aria-describedby="google-search-note"]')
+        ?.getAttribute('aria-describedby'),
+    ).toBe('google-search-note');
+    expect(
+      root
+        .querySelector('input[aria-describedby="image-search-note"]')
+        ?.getAttribute('aria-describedby'),
+    ).toBe('image-search-note');
+
+    // Add and delete an asset, then dismiss undo: Blob object URL must be revoked.
+    await el.board.open();
+    const asset = await el.board.add({
+      mimeType: 'image/png',
+      blob: new Blob(['x'], { type: 'image/png' }),
+      width: 16,
+      height: 16,
+      source: 'upload',
+      parents: [],
+    });
+    await el.updateComplete;
+    await el.board.delete(asset.id);
+    await el.updateComplete;
+    root.querySelector<HTMLButtonElement>('.toast-close')?.click();
+    await el.updateComplete;
+    expect(revokeSpy).toHaveBeenCalled();
+
+    // Navigating to /about keeps <webmcp-about> inside <main>, sets document.title, and keeps 1 <h1>.
+    root
+      .querySelector<HTMLAnchorElement>('header nav a[href="/about"]')
+      ?.click();
+    await el.updateComplete;
+    expect(document.title).toContain('What is WebMCP?');
+    expect(root.querySelector('main webmcp-about')).not.toBeNull();
+    expect(root.querySelectorAll('h1')).toHaveLength(0);
+
+    const about = root.querySelector<WebmcpAbout>('webmcp-about')!;
+    await about.updateComplete;
+    const regions = [
+      ...about.shadowRoot!.querySelectorAll<HTMLElement>(
+        '.table[role="region"]',
+      ),
+    ].map((r) => r.getAttribute('aria-label'));
+    expect(new Set(regions).size).toBe(regions.length);
+    const emptyHeaders = [...about.shadowRoot!.querySelectorAll('th')].filter(
+      (th) => !th.textContent?.trim(),
+    );
+    expect(emptyHeaders).toHaveLength(0);
+
+    // Run axe-core on /about shadow content as well.
+    const aboutRes = await axe.run(about.shadowRoot as unknown as Element);
+    expect(aboutRes.violations).toEqual([]);
+
+    revokeSpy.mockRestore();
+    el.remove();
+  });
 });

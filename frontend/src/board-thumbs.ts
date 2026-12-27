@@ -176,23 +176,30 @@ export class BoardThumbs extends LitElement {
       <ul aria-label="Board assets" @keydown=${this.onKey}>
         ${this.assets.map((a) => {
           const selected = a.id === sel;
+          const isVideo = a.mimeType.startsWith('video/');
+          const isAnim = a.mimeType === 'image/gif' || isVideo;
+          const label = isVideo
+            ? `${a.name} (MP4 anim)`
+            : isAnim
+              ? `${a.name} (anim)`
+              : a.name;
           return html`<li data-id=${a.id} ?data-selected=${selected}>
             <button
               type="button"
               class="thumb"
               aria-pressed=${selected ? 'true' : 'false'}
-              aria-label=${a.name}
+              aria-label=${label}
               tabindex=${selected ? 0 : -1}
               title=${`${a.name} · ${a.source} · ${a.width}×${a.height}`}
               aria-keyshortcuts="Delete"
               @click=${() => this.choose(a.id)}
             >
               ${
-                a.mimeType.startsWith('video/')
+                isVideo
                   ? html`<span class="vid" aria-hidden="true">MP4</span>`
-                  : html`<img src=${this.urlFor(a)} alt=${a.name} loading="lazy" />`
+                  : html`<img src=${this.urlFor(a)} alt="" loading="lazy" />`
               }
-              ${a.mimeType === 'image/gif' || a.mimeType.startsWith('video/') ? html`<span class="tag" aria-hidden="true">anim</span>` : nothing}
+              ${isAnim ? html`<span class="tag" aria-hidden="true">anim</span>` : nothing}
             </button>
             <button
               type="button"
