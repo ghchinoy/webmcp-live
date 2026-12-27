@@ -45,5 +45,6 @@ COPY --from=backend /app/server .
 COPY --from=frontend /src/frontend/dist ./frontend/dist
 USER app
 ENV PORT=8080
+ENV WEBMCP_AUTH_MODE=byok
 EXPOSE 8080
 CMD ["./server"]

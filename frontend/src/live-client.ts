@@ -503,7 +503,7 @@ export class LiveClient extends EventTarget {
 
 function summarizeResult(r: ToolResult): string {
   if (typeof r.asset_id === 'string') {
-    const ms = r.model_ms ?? r.ffmpeg_ms;
+    const ms = r.model_ms ?? r.ffmpeg_ms ?? r.canvas_ms;
     return `${r.asset_id} ${r.width}x${r.height}${ms ? ` in ${ms} ms` : ''}${r.quality === 'high' ? ' (high quality)' : ''}`;
   }
   return JSON.stringify(r).slice(0, 160);

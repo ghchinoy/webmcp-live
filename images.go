@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -69,10 +70,22 @@ type imageGenerateOptions struct {
 	GroundWithSearch bool
 }
 
+type imageGroundingSource struct {
+	Title string `json:"title,omitempty"`
+	URI   string `json:"uri"`
+}
+
+type imageGrounding struct {
+	WebQueries   []string               `json:"web_queries,omitempty"`
+	ImageQueries []string               `json:"image_queries,omitempty"`
+	Sources      []imageGroundingSource `json:"sources,omitempty"`
+}
+
 type imageGenerateResult struct {
 	Blob            *genai.Blob
 	Grounded        bool
 	GroundingChunks int
+	Grounding       *imageGrounding
 }
 
 type imageService struct {
@@ -107,12 +120,13 @@ func (s *imageService) modelFor(quality string) string {
 }
 
 type imageResponse struct {
-	MIMEType string `json:"mime_type"`
-	Data     string `json:"data"` // base64
-	Model    string `json:"model"`
-	Quality  string `json:"quality"`
-	Millis   int64  `json:"millis"`
-	Grounded bool   `json:"grounded,omitempty"`
+	MIMEType  string          `json:"mime_type"`
+	Data      string          `json:"data"` // base64
+	Model     string          `json:"model"`
+	Quality   string          `json:"quality"`
+	Millis    int64           `json:"millis"`
+	Grounded  bool            `json:"grounded,omitempty"`
+	Grounding *imageGrounding `json:"grounding,omitempty"`
 }
 
 func rejectImageRequest(w http.ResponseWriter, r *http.Request, status int, reason, msg string) {
@@ -287,12 +301,13 @@ func (s *imageService) respond(w http.ResponseWriter, r *http.Request, quality s
 	)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(imageResponse{
-		MIMEType: res.Blob.MIMEType,
-		Data:     base64.StdEncoding.EncodeToString(res.Blob.Data),
-		Model:    model,
-		Quality:  quality,
-		Millis:   millis,
-		Grounded: res.Grounded,
+		MIMEType:  res.Blob.MIMEType,
+		Data:      base64.StdEncoding.EncodeToString(res.Blob.Data),
+		Model:     model,
+		Quality:   quality,
+		Millis:    millis,
+		Grounded:  res.Grounded,
+		Grounding: res.Grounding,
 	})
 }
 
@@ -335,16 +350,120 @@ func (s *imageService) callModelWithPool(ctx context.Context, pool *livebridge.C
 	}
 	var grounded bool
 	var chunks int
+	var grounding *imageGrounding
 	if len(resp.Candidates) > 0 && resp.Candidates[0].GroundingMetadata != nil {
 		gm := resp.Candidates[0].GroundingMetadata
 		chunks = len(gm.GroundingChunks)
-		grounded = chunks > 0 || len(gm.WebSearchQueries) > 0 || len(gm.ImageSearchQueries) > 0
+		grounding = extractImageGrounding(gm)
+		grounded = chunks > 0 || grounding != nil
 	}
 	return imageGenerateResult{
 		Blob:            blob,
 		Grounded:        grounded,
 		GroundingChunks: chunks,
+		Grounding:       grounding,
 	}, nil
+}
+
+const (
+	maxGroundingQueries = 6
+	maxGroundingSources = 8
+)
+
+// extractImageGrounding extracts bounded, sanitized web/image search queries
+// and HTTP(S) source citations from Gemini GroundingMetadata.
+func extractImageGrounding(gm *genai.GroundingMetadata) *imageGrounding {
+	if gm == nil {
+		return nil
+	}
+	webQueries := dedupeGroundingStrings(gm.WebSearchQueries, maxGroundingQueries, 160)
+	imageQueries := dedupeGroundingStrings(gm.ImageSearchQueries, maxGroundingQueries, 160)
+
+	var sources []imageGroundingSource
+	seenURI := make(map[string]bool)
+	addSource := func(rawURI, title, domain string) {
+		if len(sources) >= maxGroundingSources {
+			return
+		}
+		uri, host := sanitizeGroundingURI(rawURI)
+		if uri == "" || seenURI[uri] {
+			return
+		}
+		seenURI[uri] = true
+		label := strings.TrimSpace(title)
+		if label == "" {
+			label = strings.TrimSpace(domain)
+		}
+		if label == "" {
+			label = host
+		}
+		sources = append(sources, imageGroundingSource{
+			Title: truncate(label, 120),
+			URI:   uri,
+		})
+	}
+
+	for _, chunk := range gm.GroundingChunks {
+		if chunk == nil {
+			continue
+		}
+		if chunk.Web != nil {
+			addSource(chunk.Web.URI, chunk.Web.Title, chunk.Web.Domain)
+		}
+		if chunk.Image != nil {
+			rawURI := chunk.Image.SourceURI
+			if strings.TrimSpace(rawURI) == "" {
+				rawURI = chunk.Image.ImageURI
+			}
+			addSource(rawURI, chunk.Image.Title, chunk.Image.Domain)
+		}
+	}
+
+	if len(webQueries) == 0 && len(imageQueries) == 0 && len(sources) == 0 {
+		return nil
+	}
+	return &imageGrounding{
+		WebQueries:   webQueries,
+		ImageQueries: imageQueries,
+		Sources:      sources,
+	}
+}
+
+func dedupeGroundingStrings(in []string, maxItems, maxRunes int) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, s := range in {
+		if len(out) >= maxItems {
+			break
+		}
+		clean := strings.TrimSpace(s)
+		if clean == "" {
+			continue
+		}
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, truncate(clean, maxRunes))
+	}
+	return out
+}
+
+func sanitizeGroundingURI(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 {
+		return "", ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", ""
+	}
+	return u.String(), u.Hostname()
 }
 
 func redactSecret(msg string, secrets ...string) string {

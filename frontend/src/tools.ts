@@ -14,21 +14,30 @@
  * limitations under the License.
  */
 
-import { type Asset, type Board, summarize, ToolError } from './board';
+import {
+  type Asset,
+  type Board,
+  type ImageGrounding,
+  summarize,
+  ToolError,
+} from './board';
+import {
+  type CanvasOpResult,
+  combineCanvas,
+  convertCanvas,
+  cropCanvas,
+  resizeCanvas,
+  rotateFlipCanvas,
+} from './canvas-ops';
 import type { FfmpegRunner } from './ffmpeg';
 import {
   adjustJob,
   animationJob,
   ASPECTS,
-  combineJob,
-  convertJob,
-  cropJob,
   type FfmpegJob,
   FILTERS,
   filterJob,
   oneOf,
-  resizeJob,
-  rotateFlipJob,
 } from './image-ops';
 import {
   base64ToBlob,
@@ -285,8 +294,53 @@ const AI_IMAGE_OUTPUT = createdAssetOutput(
       description:
         'True when Google Web & Image Search grounding was used to inform the generated image.',
     },
+    grounding: {
+      type: 'object',
+      description:
+        'Search queries and web/image source citations returned when search grounding ran.',
+      properties: {
+        web_queries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Web search queries issued during generation.',
+        },
+        image_queries: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Image search queries issued during generation.',
+        },
+        sources: {
+          type: 'array',
+          description: 'Web or image source references cited by grounding.',
+          items: obj(
+            {
+              title: {
+                type: 'string',
+                description: 'Display title or domain of the source.',
+              },
+              uri: {
+                type: 'string',
+                description: 'HTTP(S) URL of the cited source.',
+              },
+            },
+            ['uri'],
+          ),
+        },
+      },
+    },
   },
   ['prompt', 'quality', 'model_ms', 'model'],
+);
+
+const CANVAS_ASSET_OUTPUT = createdAssetOutput(
+  {
+    canvas_ms: {
+      type: 'integer',
+      description:
+        'Total local OffscreenCanvas processing time in milliseconds.',
+    },
+  },
+  ['canvas_ms'],
 );
 
 const FFMPEG_ASSET_OUTPUT = createdAssetOutput(
@@ -311,6 +365,29 @@ function created(
   extra: Record<string, unknown> = {},
 ): ToolOutput {
   return { result: { ...summarize(asset), ...extra, selected: true }, asset };
+}
+
+/** Runs a native OffscreenCanvas op on one or more assets and stores the result. */
+async function runCanvas(
+  ctx: ToolContext,
+  source: string,
+  inputs: Asset[],
+  op: () => Promise<CanvasOpResult>,
+): Promise<ToolOutput> {
+  ctx.signal.throwIfAborted();
+  const out = await op();
+  ctx.signal.throwIfAborted();
+  const asset = await ctx.board.add({
+    mimeType: out.blob.type || 'image/png',
+    blob: out.blob,
+    width: out.width,
+    height: out.height,
+    source,
+    parents: inputs.map((a) => a.id),
+  });
+  return created(asset, {
+    canvas_ms: out.ms,
+  });
 }
 
 /** Runs an ffmpeg job on one or more assets and stores the result. */
@@ -389,11 +466,52 @@ function referenceAssets(
   return list.map((id) => stillImage(ctx.board.require(id)));
 }
 
+function sanitizeGrounding(raw: unknown): ImageGrounding | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const g = raw as Record<string, unknown>;
+  const strList = (v: unknown) =>
+    Array.isArray(v)
+      ? v
+          .filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+          .slice(0, 6)
+      : [];
+  const web_queries = strList(g.web_queries);
+  const image_queries = strList(g.image_queries);
+  const sources = Array.isArray(g.sources)
+    ? g.sources
+        .filter(
+          (s): s is Record<string, unknown> => !!s && typeof s === 'object',
+        )
+        .map((s) => {
+          const uri = typeof s.uri === 'string' ? s.uri.trim() : '';
+          if (!/^https?:\/\//i.test(uri)) return null;
+          const title = typeof s.title === 'string' ? s.title.trim() : '';
+          return title ? { title, uri } : { uri };
+        })
+        .filter((s): s is { title?: string; uri: string } => s !== null)
+        .slice(0, 8)
+    : [];
+  if (!web_queries.length && !image_queries.length && !sources.length) {
+    return undefined;
+  }
+  return {
+    ...(web_queries.length ? { web_queries } : {}),
+    ...(image_queries.length ? { image_queries } : {}),
+    ...(sources.length ? { sources } : {}),
+  };
+}
+
 async function callImageApi(
   ctx: ToolContext,
   path: string,
   body: Record<string, unknown>,
-): Promise<{ blob: Blob; model: string; millis: number; grounded: boolean }> {
+): Promise<{
+  blob: Blob;
+  model: string;
+  millis: number;
+  grounded: boolean;
+  grounding?: ImageGrounding;
+}> {
   const res = await ctx.fetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -410,12 +528,15 @@ async function callImageApi(
     model: string;
     millis: number;
     grounded?: boolean;
+    grounding?: unknown;
   };
+  const grounding = sanitizeGrounding(data.grounding);
   return {
     blob: base64ToBlob(data.data, data.mime_type),
     model: data.model,
     millis: data.millis,
-    grounded: Boolean(data.grounded),
+    grounded: Boolean(data.grounded) || Boolean(grounding),
+    grounding,
   };
 }
 
@@ -840,12 +961,15 @@ export const TOOLS: ToolDef[] = [
         prompt,
         model: r.model,
         quality,
+        ...(r.grounded ? { grounded: true } : {}),
+        ...(r.grounding ? { grounding: r.grounding } : {}),
       });
       return created(asset, {
         model_ms: r.millis,
         quality,
         model: r.model,
         ...(r.grounded ? { grounded: true } : {}),
+        ...(r.grounding ? { grounding: r.grounding } : {}),
       });
     },
   },
@@ -910,12 +1034,15 @@ export const TOOLS: ToolDef[] = [
         prompt: instruction,
         model: r.model,
         quality,
+        ...(r.grounded ? { grounded: true } : {}),
+        ...(r.grounding ? { grounding: r.grounding } : {}),
       });
       return created(asset, {
         model_ms: r.millis,
         quality,
         model: r.model,
         ...(r.grounded ? { grounded: true } : {}),
+        ...(r.grounding ? { grounding: r.grounding } : {}),
       });
     },
   },
@@ -961,14 +1088,11 @@ export const TOOLS: ToolDef[] = [
           'Bottom crop boundary as a fraction of image height (1 = bottom edge).',
       },
     }),
-    outputSchema: FFMPEG_ASSET_OUTPUT,
+    outputSchema: CANVAS_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
-      return runFfmpeg(
-        ctx,
-        'crop_image',
-        [src],
-        cropJob(src.mimeType, src, args),
+      return runCanvas(ctx, 'crop_image', [src], () =>
+        cropCanvas(src.blob, src.mimeType, src, args),
       );
     },
   },
@@ -1001,14 +1125,11 @@ export const TOOLS: ToolDef[] = [
           'Target height in pixels; width scales proportionally when omitted.',
       },
     }),
-    outputSchema: FFMPEG_ASSET_OUTPUT,
+    outputSchema: CANVAS_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
-      return runFfmpeg(
-        ctx,
-        'resize_image',
-        [src],
-        resizeJob(src.mimeType, src, args),
+      return runCanvas(ctx, 'resize_image', [src], () =>
+        resizeCanvas(src.blob, src.mimeType, src, args),
       );
     },
   },
@@ -1031,14 +1152,11 @@ export const TOOLS: ToolDef[] = [
         description: 'Mirror direction applied to the image.',
       },
     }),
-    outputSchema: FFMPEG_ASSET_OUTPUT,
+    outputSchema: CANVAS_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
-      return runFfmpeg(
-        ctx,
-        'rotate_flip_image',
-        [src],
-        rotateFlipJob(src.mimeType, args),
+      return runCanvas(ctx, 'rotate_flip_image', [src], () =>
+        rotateFlipCanvas(src.blob, src.mimeType, args),
       );
     },
   },
@@ -1201,15 +1319,12 @@ export const TOOLS: ToolDef[] = [
       },
       ['asset_ids'],
     ),
-    outputSchema: FFMPEG_ASSET_OUTPUT,
+    outputSchema: CANVAS_ASSET_OUTPUT,
     async execute(args, ctx) {
       const inputs = manyAssets(ctx, args.asset_ids, 2, 4);
-      return runFfmpeg(
-        ctx,
-        'combine_images',
-        inputs,
-        combineJob(
-          inputs.map((a) => a.mimeType),
+      return runCanvas(ctx, 'combine_images', inputs, () =>
+        combineCanvas(
+          inputs.map((a) => a.blob),
           args,
         ),
       );
@@ -1282,14 +1397,11 @@ export const TOOLS: ToolDef[] = [
       },
       ['format'],
     ),
-    outputSchema: FFMPEG_ASSET_OUTPUT,
+    outputSchema: CANVAS_ASSET_OUTPUT,
     async execute(args, ctx) {
       const src = stillImage(ctx.board.target(args.asset_id));
-      return runFfmpeg(
-        ctx,
-        'convert_image',
-        [src],
-        convertJob(src.mimeType, args),
+      return runCanvas(ctx, 'convert_image', [src], () =>
+        convertCanvas(src.blob, args),
       );
     },
   },

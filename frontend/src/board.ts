@@ -16,6 +16,17 @@
 
 import { WebmcpToolError } from '@ghchinoy/livebridge';
 
+export interface ImageGroundingSource {
+  title?: string;
+  uri: string;
+}
+
+export interface ImageGrounding {
+  web_queries?: string[];
+  image_queries?: string[];
+  sources?: ImageGroundingSource[];
+}
+
 /** One image (or animation) on the board. Blobs live in IndexedDB. */
 export interface Asset {
   id: string;
@@ -35,6 +46,10 @@ export interface Asset {
   model?: string;
   /** Quality tier it was made with (generate/edit only). */
   quality?: 'fast' | 'high';
+  /** Whether Web & Image Search grounding was used (generate/edit only). */
+  grounded?: boolean;
+  /** Search queries and source links returned by grounded generation/editing. */
+  grounding?: ImageGrounding;
 }
 
 export type AssetInput = Omit<Asset, 'id' | 'createdAt' | 'name'> & {

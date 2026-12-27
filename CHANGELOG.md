@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### Added
+
+- **Zero-Key Demo UX & Floating Stage Toolbar (`frontend/src/app.ts`):**
+  - Added a one-click **"try with a sample image"** CTA on the empty stage that synthesizes a crisp 960×720 *Harbor Dusk* poster locally on `OffscreenCanvas` (zero network requests, no API key required).
+  - Added a persistent Luminous floating pill toolbar (`.stage-toolbar`, `role="toolbar"`) for still images — **Crop 1:1**, **Rotate 90°**, **Filter…**, **Add text** (inline caption popover), and **Animate** — working live or offline, with or without an API key, and routing every click through `ToolHost.call()` (WebMCP) so actions appear in the Tool Calls log.
+  - Stopped auto-expanding the API key panel on initial empty page loads in BYOK mode (keeping the amber `Set Gemini API key` header pill and defaulting **Run a tool by hand** to `filter_image` when no key is saved).
+- **Web & Image Search Grounding Citations (`images.go`, `frontend/src/board.ts`, `frontend/src/tools.ts`, `frontend/src/app.ts`):**
+  - Extracted bounded, deduplicated `web_queries`, `image_queries`, and HTTP(S)-sanitized `sources` from `GroundingMetadata` (`Web` and `Image` chunks) in `images.go` and returned them via `imageResponse.grounding` and `AI_IMAGE_OUTPUT`.
+  - Persisted `grounded` and `grounding` on IndexedDB `Asset` records, preserved `ground_with_search: true` on **Redo in high quality**, and rendered a **Search-grounded** badge (with query tooltip) and clickable source pills under the stage caption.
+- **Developer & Diagnostics Polish (`frontend/src/app.ts`, `Dockerfile`, `docs/deployment.md`):**
+  - Auto-populated per-tool sample JSON arguments in **Run a tool by hand** when switching tools, and added an expandable **Registered tool schemas** inspector inside **WebMCP diagnostics** showing each tool's annotations, `inputSchema`, and `outputSchema`.
+  - Defaulted `ENV WEBMCP_AUTH_MODE=byok` in `Dockerfile` and fixed a stale `navigator.modelContext` reference in `docs/deployment.md`.
+
+### Changed
+
+- **Native `OffscreenCanvas` Pipeline & Bundle Splitting (`frontend/src/canvas-ops.ts`, `frontend/src/media.ts`, `frontend/src/image-ops.ts`, `frontend/src/tools.ts`, `frontend/src/app.ts`):**
+  - Moved `crop_image`, `resize_image`, `rotate_flip_image`, `combine_images`, and `convert_image` from `ffmpeg.wasm` to native browser `OffscreenCanvas` (`canvas_ms` schema), eliminating the 8 MiB Brotli WASM download for basic geometry, collage, and format conversions. Only `filter_image`, `adjust_image`, and `make_animation` now load `ffmpeg.wasm`.
+  - Added header-only binary dimension parsing (`parseImageHeaderSize` for PNG, JPEG, WebP, and GIF) in `frontend/src/media.ts` before falling back to `createImageBitmap`.
+  - Optimized `animationJob` in `frontend/src/image-ops.ts` to scale and pad each still frame once before `loop=loop=…:size=1:start=0` rather than repeating per output frame.
+  - Lazy-loaded `about-view.ts` on `/about` navigation, splitting 46.6 kB (`16.3 kB` gzip) out of the initial studio bundle.
+
 ## [0.2.3] - 2026-12-26
 
 ### Added

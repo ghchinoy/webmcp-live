@@ -24,11 +24,10 @@ import {
 } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 import './theme.css';
-import './about-view';
 import './board-thumbs';
 import { Mic, Player } from './audio';
 import { type Asset, Board, isAnimation, RemovedEvent } from './board';
-import { extFor } from './image-ops';
+import { extFor, FILTERS } from './image-ops';
 import { FfmpegRunner } from './ffmpeg';
 import {
   ApiKeyStore,
@@ -122,6 +121,180 @@ export const TOOL_GROUPS: Record<string, string[]> = {
     'convert_image',
   ],
 };
+
+const SAMPLE_TOOL_ARGS: Record<string, string> = {
+  list_assets: '{}',
+  describe_board: '{}',
+  select_asset: '{"asset_id": "a1"}',
+  upload_image: '{"prompt": "Choose a reference image"}',
+  delete_asset: '{"asset_id": "a1"}',
+  clear_board: '{}',
+  generate_image: '{"prompt": "a watercolor fox in a snowy forest"}',
+  edit_image: '{"instruction": "turn the sky into golden hour"}',
+  crop_image: '{"aspect_ratio": "1:1"}',
+  resize_image: '{"scale": 0.5}',
+  rotate_flip_image: '{"rotate": 90}',
+  adjust_image: '{"brightness": 0.1, "contrast": 1.2, "saturation": 1.3}',
+  filter_image: '{"filter": "sepia"}',
+  add_text: '{"text": "Harbor Nights", "position": "bottom", "size": "medium"}',
+  combine_images: '{"asset_ids": ["a1", "a2"], "layout": "horizontal"}',
+  make_animation:
+    '{"asset_ids": ["a1", "a2"], "format": "gif", "seconds_per_frame": 0.5}',
+  convert_image: '{"format": "webp", "quality": 85}',
+};
+
+function isSafeHttpUri(uri: string): boolean {
+  return /^https?:\/\//i.test(uri.trim());
+}
+
+function groundingTooltip(a: Asset): string {
+  const parts: string[] = [];
+  if (a.grounding?.web_queries?.length) {
+    parts.push(`Web: ${a.grounding.web_queries.join(', ')}`);
+  }
+  if (a.grounding?.image_queries?.length) {
+    parts.push(`Image: ${a.grounding.image_queries.join(', ')}`);
+  }
+  return parts.length
+    ? `Search-grounded (${parts.join(' · ')})`
+    : 'Grounded with Google Web & Image Search';
+}
+
+function sourceLabel(title: string | undefined, uri: string): string {
+  if (title?.trim()) return title.trim();
+  try {
+    return new URL(uri).hostname.replace(/^www\./, '');
+  } catch {
+    return uri;
+  }
+}
+
+/** Draws a crisp local 960×720 Harbor Dusk sample poster on OffscreenCanvas (zero network). */
+async function renderSamplePosterBlob(): Promise<{
+  blob: Blob;
+  width: number;
+  height: number;
+}> {
+  const width = 960;
+  const height = 720;
+  const canvas = new OffscreenCanvas(width, height);
+  const ctx = canvas.getContext('2d')!;
+
+  // Dusk sky gradient
+  const sky = ctx.createLinearGradient(0, 0, 0, height * 0.68);
+  sky.addColorStop(0, '#131d3a');
+  sky.addColorStop(0.5, '#3a3466');
+  sky.addColorStop(0.82, '#c8645c');
+  sky.addColorStop(1, '#f4b572');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, width, height);
+
+  // Stars
+  ctx.fillStyle = 'rgba(255, 250, 235, 0.85)';
+  const stars = [
+    [95, 78, 2],
+    [180, 120, 1.5],
+    [255, 62, 2.2],
+    [390, 95, 1.6],
+    [510, 58, 2],
+    [680, 110, 1.5],
+    [760, 70, 2.2],
+    [855, 130, 1.8],
+    [310, 155, 1.3],
+    [620, 165, 1.4],
+  ];
+  for (const [x, y, r] of stars) {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Warm crescent moon glow
+  const moonGlow = ctx.createRadialGradient(220, 190, 12, 220, 190, 110);
+  moonGlow.addColorStop(0, 'rgba(255, 238, 195, 0.95)');
+  moonGlow.addColorStop(0.35, 'rgba(255, 210, 145, 0.35)');
+  moonGlow.addColorStop(1, 'rgba(255, 210, 145, 0)');
+  ctx.fillStyle = moonGlow;
+  ctx.beginPath();
+  ctx.arc(220, 190, 110, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fff5d8';
+  ctx.beginPath();
+  ctx.arc(220, 190, 32, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Sea
+  const seaY = Math.round(height * 0.66);
+  const sea = ctx.createLinearGradient(0, seaY, 0, height);
+  sea.addColorStop(0, '#2a3759');
+  sea.addColorStop(0.45, '#182441');
+  sea.addColorStop(1, '#0d1426');
+  ctx.fillStyle = sea;
+  ctx.fillRect(0, seaY, width, height - seaY);
+
+  // Shimmering horizon reflections
+  ctx.fillStyle = 'rgba(246, 189, 122, 0.42)';
+  for (let i = 0; i < 9; i++) {
+    const ry = seaY + 14 + i * 22;
+    const rw = Math.max(24, 150 - i * 14);
+    ctx.fillRect(220 - rw / 2 + (i % 2 === 0 ? -8 : 10), ry, rw, 5);
+  }
+
+  // Lighthouse light beam
+  const beam = ctx.createLinearGradient(675, 240, 140, 165);
+  beam.addColorStop(0, 'rgba(255, 243, 186, 0.72)');
+  beam.addColorStop(1, 'rgba(255, 243, 186, 0)');
+  ctx.fillStyle = beam;
+  ctx.beginPath();
+  ctx.moveTo(675, 232);
+  ctx.lineTo(130, 130);
+  ctx.lineTo(130, 255);
+  ctx.lineTo(675, 252);
+  ctx.closePath();
+  ctx.fill();
+
+  // Rocky promontory
+  ctx.fillStyle = '#141a2b';
+  ctx.beginPath();
+  ctx.moveTo(520, seaY + 35);
+  ctx.quadraticCurveTo(610, seaY - 58, 725, seaY - 46);
+  ctx.lineTo(width, seaY - 12);
+  ctx.lineTo(width, height);
+  ctx.lineTo(480, height);
+  ctx.closePath();
+  ctx.fill();
+
+  // Lighthouse tower
+  ctx.fillStyle = '#f3eee7';
+  ctx.beginPath();
+  ctx.moveTo(656, 258);
+  ctx.lineTo(694, 258);
+  ctx.lineTo(712, seaY - 40);
+  ctx.lineTo(638, seaY - 40);
+  ctx.closePath();
+  ctx.fill();
+
+  // Crimson lighthouse stripes
+  ctx.fillStyle = '#c44536';
+  ctx.fillRect(653, 298, 44, 34);
+  ctx.fillRect(646, 366, 58, 38);
+
+  // Lantern room & dome
+  ctx.fillStyle = '#1d2438';
+  ctx.fillRect(652, 224, 46, 34);
+  ctx.fillStyle = '#fff0a8';
+  ctx.fillRect(659, 230, 32, 22);
+  ctx.fillStyle = '#c44536';
+  ctx.beginPath();
+  ctx.moveTo(646, 224);
+  ctx.lineTo(675, 198);
+  ctx.lineTo(704, 224);
+  ctx.closePath();
+  ctx.fill();
+
+  const blob = await canvas.convertToBlob({ type: 'image/png' });
+  return { blob, width, height };
+}
 
 const SETTINGS_KEY = 'webmcp-live.settings';
 
@@ -219,9 +392,11 @@ export class WebmcpLab extends LitElement {
   @state() private settings = loadSettings();
   @state() private running: string[] = [];
   @state() private manualTool = 'generate_image';
-  @state() private manualArgs =
-    '{"prompt": "a watercolor fox in a snowy forest"}';
+  @state() private manualArgs = SAMPLE_TOOL_ARGS.generate_image;
   @state() private manualOut = '';
+  @state() private showTextBar = false;
+  @state() private quickText = '';
+  @state() private toolbarError = '';
   @state() private tick = 0;
   @state() private confirmClear = false;
   @state() private redoing = false;
@@ -322,11 +497,15 @@ export class WebmcpLab extends LitElement {
       if (
         e.result.error &&
         this.serverConfig?.allowClientKey &&
-        /invalid or expired gemini api key/i.test(String(e.result.error))
+        (/invalid or expired gemini api key/i.test(String(e.result.error)) ||
+          /gemini api key required/i.test(String(e.result.error)))
       ) {
         this.showApiKeyPanel = true;
-        this.apiKeyNotice =
-          'Your saved Gemini API key was rejected (invalid, expired, or deleted). Paste a valid key above.';
+        this.apiKeyNotice = /gemini api key required/i.test(
+          String(e.result.error),
+        )
+          ? 'Enter your Gemini Developer API key above to use AI image generation or voice.'
+          : 'Your saved Gemini API key was rejected (invalid, expired, or deleted). Paste a valid key above.';
       }
       this.sendToolBeacon(
         e.name,
@@ -360,6 +539,7 @@ export class WebmcpLab extends LitElement {
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('keydown', this.onUndoKey);
     this.syncDocumentTitle();
+    this.ensureAboutLoaded();
     this.board.addEventListener('removed', (e) =>
       this.offerUndo(e as RemovedEvent),
     );
@@ -449,8 +629,13 @@ export class WebmcpLab extends LitElement {
         const stored = await this.keyStore.load();
         this.savedApiKey = stored;
         this.apiKeyDraft = stored;
-        if (cfg.requiresClientKey && !stored) {
-          this.showApiKeyPanel = true;
+        if (
+          cfg.requiresClientKey &&
+          !stored &&
+          this.manualTool === 'generate_image'
+        ) {
+          this.manualTool = 'filter_image';
+          this.manualArgs = SAMPLE_TOOL_ARGS.filter_image;
         }
       }
     } catch {
@@ -614,6 +799,7 @@ export class WebmcpLab extends LitElement {
             aspect_ratio: nearestAspect(a.width, a.height),
             quality: 'high',
             ...(a.parents.length ? { reference_asset_ids: a.parents } : {}),
+            ...(a.grounded ? { ground_with_search: true } : {}),
           }
         : {
             asset_id: a.parents[0],
@@ -622,6 +808,7 @@ export class WebmcpLab extends LitElement {
             ...(a.parents.length > 1
               ? { reference_asset_ids: a.parents.slice(1) }
               : {}),
+            ...(a.grounded ? { ground_with_search: true } : {}),
           };
     const r = await this.host.call(
       a.source,
@@ -630,6 +817,50 @@ export class WebmcpLab extends LitElement {
     );
     this.redoing = false;
     if (r.error) this.redoError = String(r.error);
+  }
+
+  private async loadSampleImage(): Promise<void> {
+    const { blob, width, height } = await renderSamplePosterBlob();
+    await this.board.add({
+      mimeType: blob.type || 'image/png',
+      blob,
+      width,
+      height,
+      source: 'sample',
+      parents: [],
+      name: 'harbor-dusk.png',
+    });
+    this.announce('Added sample image harbor-dusk.png to the board.');
+  }
+
+  private async runToolbarTool(
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<void> {
+    this.toolbarError = '';
+    const r = await this.host.call(name, args, new AbortController().signal);
+    if (r.error) {
+      this.toolbarError = String(r.error);
+      this.announce(`${name} failed: ${String(r.error)}`);
+    } else {
+      this.announce(`${name} finished.`);
+    }
+  }
+
+  private async applyQuickText(e: Event, assetId: string): Promise<void> {
+    e.preventDefault();
+    const content = this.quickText.trim();
+    if (!content) return;
+    this.showTextBar = false;
+    this.quickText = '';
+    await this.runToolbarTool('add_text', {
+      asset_id: assetId,
+      text: content,
+      position: 'bottom',
+      size: 'medium',
+      color: 'white',
+      style: 'outline',
+    });
   }
 
   private modelLabel(a: Asset) {
@@ -694,8 +925,15 @@ export class WebmcpLab extends LitElement {
     main?.focus();
   }
 
+  private ensureAboutLoaded(): void {
+    if (this.view === 'about' && !customElements.get('webmcp-about')) {
+      void import('./about-view');
+    }
+  }
+
   private onPop = () => {
     this.view = viewFor(location.pathname);
+    this.ensureAboutLoaded();
   };
 
   /** Client-side navigation; the voice session keeps running on /about. */
@@ -703,6 +941,7 @@ export class WebmcpLab extends LitElement {
     e.preventDefault();
     history.pushState(null, '', path);
     this.view = viewFor(location.pathname);
+    this.ensureAboutLoaded();
     if (!path.includes('#')) window.scrollTo(0, 0);
   }
 
@@ -966,7 +1205,7 @@ export class WebmcpLab extends LitElement {
                   <strong>Never stored, cached, or logged on this server.</strong> Saved only in this browser's IndexedDB (<code>webmcp-live-keys</code>) and forwarded ephemerally over TLS to Google's Gemini API (<code>generativelanguage.googleapis.com</code>) for each request or voice session, then discarded immediately.
                 </p>
                 <p id="api-key-scope-hint" class="key-hint">
-                  15 of 17 local board &amp; <code>ffmpeg.wasm</code> tools work with no key; an API key is only needed for voice sessions and AI image generation/editing. You can clear it here anytime or create/revoke a dedicated key in <a href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
+                  15 of 17 local board, Canvas &amp; <code>ffmpeg.wasm</code> tools work with no key; an API key is only needed for voice sessions and AI image generation/editing. You can clear it here anytime or create/revoke a dedicated key in <a href="https://aistudio.google.com/api-keys" target="_blank" rel="noopener noreferrer">Google AI Studio</a>.
                   ${this.apiKeyNotice ? html` <strong>${this.apiKeyNotice}</strong>` : nothing}
                 </p>
               </form>
@@ -1060,10 +1299,20 @@ export class WebmcpLab extends LitElement {
                         ></video>`
                       : html`<img class="stage-media" src=${this.url(sel)} alt=${sel.prompt ?? sel.name} />`
                   }
-                  <p class="caption">
+                  ${
+                    !isAnimation(sel.mimeType)
+                      ? this.renderStageToolbar(sel, isTaskActive)
+                      : nothing
+                  }
+                  <div class="caption">
                     <a class="download" href=${this.url(sel)} download=${this.downloadName(sel)} title="Download this asset">↓ Download</a>
                     <b><bdi dir="ltr">${sel.id}</bdi></b> · ${sel.width}×${sel.height} · <bdi dir="ltr">${sel.source}</bdi>${sel.parents.length ? ` from ${sel.parents.join(', ')}` : ''}
                     ${this.modelLabel(sel)}
+                    ${
+                      sel.grounded
+                        ? html`<span class="badge-ground" title=${groundingTooltip(sel)}>Search-grounded</span>`
+                        : nothing
+                    }
                     ${
                       this.canRedoHigh(sel)
                         ? html`<button class="redo" ?disabled=${this.redoing} @click=${() => void this.redoHigh(sel)} title="Run the same ${sel.source === 'generate_image' ? 'prompt' : 'edit'} with Nano Banana 3 (about 10 s); the result is added as a new asset">
@@ -1071,13 +1320,15 @@ export class WebmcpLab extends LitElement {
                         </button>`
                         : nothing
                     }
-                    ${sel.prompt ? html`<br /><i dir="auto">${renderProseWithBdi(sel.prompt)}</i>` : nothing}
-                    ${this.redoError ? html`<br /><span class="redo-error" role="alert">${this.redoError}</span>` : nothing}
-                  </p>`
-                : html`<p class="empty">
-                    The board is empty. Start a voice session and ask for an image, or
-                    <label class="empty-upload">upload one<input type="file" accept="image/png,image/jpeg,image/webp" multiple @change=${this.onUpload} /></label>.
-                  </p>`
+                    ${sel.prompt ? html`<div class="caption-prompt"><i dir="auto">${renderProseWithBdi(sel.prompt)}</i></div>` : nothing}
+                    ${this.renderGroundingSources(sel)}
+                    ${this.redoError || this.toolbarError ? html`<div class="redo-error" role="alert">${this.redoError || this.toolbarError}</div>` : nothing}
+                  </div>`
+                : html`<div class="empty">
+                    <span>The board is empty. Start a voice session, </span>
+                    <label class="empty-upload">upload an image<input type="file" accept="image/png,image/jpeg,image/webp" multiple @change=${this.onUpload} /></label><span>, or </span>
+                    <button type="button" class="empty-sample" @click=${() => void this.loadSampleImage()}>try with a sample image</button><span>.</span>
+                  </div>`
             }
             ${this.running.length ? html`<p class="busy" aria-live="polite">${renderSpinner()} Running ${this.running.join(', ')}…</p>` : nothing}
           </div>
@@ -1230,7 +1481,16 @@ export class WebmcpLab extends LitElement {
             ${this.renderDiagnostics()}
             <details>
               <summary><span>Run a tool by hand</span>${renderChevron()}</summary>
-              <select .value=${this.manualTool} @change=${(e: Event) => (this.manualTool = (e.target as HTMLSelectElement).value)} aria-label="Tool">
+              <select
+                .value=${this.manualTool}
+                @change=${(e: Event) => {
+                  const next = (e.target as HTMLSelectElement).value;
+                  this.manualTool = next;
+                  this.manualArgs = SAMPLE_TOOL_ARGS[next] ?? '{}';
+                  this.manualOut = '';
+                }}
+                aria-label="Tool"
+              >
                 ${TOOLS.map((t) => html`<option value=${t.name} ?selected=${t.name === this.manualTool}>${t.name}</option>`)}
               </select>
               <textarea rows="3" .value=${this.manualArgs} @input=${(e: Event) => (this.manualArgs = (e.target as HTMLTextAreaElement).value)} aria-label="Arguments (JSON)"></textarea>
@@ -1260,6 +1520,153 @@ export class WebmcpLab extends LitElement {
         }
       </div>
     `;
+  }
+
+  private renderStageToolbar(sel: Asset, disabled: boolean) {
+    const stillAssets = this.assets.filter((a) => !isAnimation(a.mimeType));
+    const canAnimate = stillAssets.length >= 2;
+    return html`
+      <div class="stage-toolbar-wrap">
+        ${
+          this.showTextBar
+            ? html`<form
+                class="quick-text-bar"
+                @submit=${(e: Event) => void this.applyQuickText(e, sel.id)}
+              >
+                <input
+                  type="text"
+                  maxlength="200"
+                  aria-label="Caption text"
+                  placeholder="Add caption text…"
+                  .value=${this.quickText}
+                  @input=${(e: Event) =>
+                    (this.quickText = (e.target as HTMLInputElement).value)}
+                />
+                <button
+                  type="submit"
+                  class="primary"
+                  ?disabled=${disabled || !this.quickText.trim()}
+                >
+                  Apply
+                </button>
+                <button
+                  type="button"
+                  @click=${() => {
+                    this.showTextBar = false;
+                    this.quickText = '';
+                  }}
+                >
+                  Cancel
+                </button>
+              </form>`
+            : nothing
+        }
+        <div
+          class="stage-toolbar"
+          role="toolbar"
+          aria-label="Quick local tools"
+        >
+          <button
+            type="button"
+            ?disabled=${disabled}
+            title="Centre-crop to 1:1 square via WebMCP crop_image"
+            @click=${() =>
+              void this.runToolbarTool('crop_image', {
+                asset_id: sel.id,
+                aspect_ratio: '1:1',
+              })}
+          >
+            Crop 1:1
+          </button>
+          <button
+            type="button"
+            ?disabled=${disabled}
+            title="Rotate 90° clockwise via WebMCP rotate_flip_image"
+            @click=${() =>
+              void this.runToolbarTool('rotate_flip_image', {
+                asset_id: sel.id,
+                rotate: 90,
+              })}
+          >
+            Rotate 90°
+          </button>
+          <select
+            class="toolbar-select"
+            aria-label="Apply filter"
+            ?disabled=${disabled}
+            @change=${(e: Event) => {
+              const select = e.target as HTMLSelectElement;
+              const filter = select.value;
+              select.value = '';
+              if (filter) {
+                void this.runToolbarTool('filter_image', {
+                  asset_id: sel.id,
+                  filter,
+                });
+              }
+            }}
+          >
+            <option value="">Filter…</option>
+            ${Object.keys(FILTERS).map(
+              (f) => html`<option value=${f}>${f}</option>`,
+            )}
+          </select>
+          <button
+            type="button"
+            ?disabled=${disabled}
+            aria-expanded=${this.showTextBar ? 'true' : 'false'}
+            title="Draw a caption onto the image via WebMCP add_text"
+            @click=${() => {
+              this.showTextBar = !this.showTextBar;
+              this.toolbarError = '';
+            }}
+          >
+            Add text
+          </button>
+          <button
+            type="button"
+            ?disabled=${disabled || !canAnimate}
+            title=${
+              canAnimate
+                ? 'Combine up to 4 recent still images into a GIF via WebMCP make_animation'
+                : 'Add at least 2 still images to animate'
+            }
+            @click=${() =>
+              void this.runToolbarTool('make_animation', {
+                asset_ids: stillAssets.slice(-4).map((a) => a.id),
+                format: 'gif',
+                seconds_per_frame: 0.6,
+              })}
+          >
+            Animate
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderGroundingSources(sel: Asset) {
+    const sources = (sel.grounding?.sources ?? []).filter((s) =>
+      isSafeHttpUri(s.uri),
+    );
+    if (!sources.length) return nothing;
+    return html`<div
+      class="grounding-sources"
+      aria-label="Search grounding sources"
+    >
+      <span class="sources-label">Sources:</span>
+      ${sources.map(
+        (s) =>
+          html`<a
+            class="source-pill"
+            href=${s.uri}
+            target="_blank"
+            rel="noopener noreferrer"
+            title=${s.uri}
+            >${sourceLabel(s.title, s.uri)}</a
+          >`,
+      )}
+    </div>`;
   }
 
   private renderDiagnostics() {
@@ -1312,6 +1719,32 @@ export class WebmcpLab extends LitElement {
           this.listedToolsCount = ts.length;
           this.tick++;
         })}>Re-list tools</button>
+      <details class="schema-inspector">
+        <summary><span>Registered tool schemas (${TOOLS.length})</span>${renderChevron()}</summary>
+        <div class="schema-list">
+          ${TOOLS.map(
+            (t) => html`<details class="schema-item">
+              <summary>
+                <span class="schema-name"><code>${t.name}</code>${t.title ? html` <span class="schema-title">— ${t.title}</span>` : nothing}</span>
+                <span class="schema-flags">
+                  ${t.readOnly ? html`<span class="flag">readOnly</span>` : nothing}
+                  ${t.consequential ? html`<span class="flag warn-flag">consequential</span>` : nothing}
+                  ${t.untrusted ? html`<span class="flag">untrusted</span>` : nothing}
+                </span>
+              </summary>
+              <p class="schema-desc">${t.description}</p>
+              <div class="schema-label">inputSchema</div>
+              <pre tabindex="0">${JSON.stringify(t.inputSchema, null, 2)}</pre>
+              ${
+                t.outputSchema
+                  ? html`<div class="schema-label">outputSchema</div>
+                      <pre tabindex="0">${JSON.stringify(t.outputSchema, null, 2)}</pre>`
+                  : nothing
+              }
+            </details>`,
+          )}
+        </div>
+      </details>
     </details>`;
   }
 
@@ -1484,17 +1917,192 @@ export class WebmcpLab extends LitElement {
     .empty {
       position: relative;
       z-index: 1;
-      padding: 8px 16px;
+      padding: 10px 18px;
       border-radius: 999px;
       background: var(--surface-bright);
       color: var(--on-surface-variant);
+      text-align: center;
+      line-height: 1.6;
+      max-width: 90%;
     }
-    .empty-upload {
+    .empty-upload, .empty-sample {
       color: var(--primary);
       font-weight: 500;
       text-decoration: underline;
       text-underline-offset: 2px;
       cursor: pointer;
+    }
+    .empty-sample {
+      border: 0;
+      background: transparent;
+      padding: 0;
+      border-radius: var(--radius-xs);
+    }
+    .empty-sample:hover:not(:disabled) {
+      background: transparent;
+      filter: brightness(0.92);
+    }
+    .stage-toolbar-wrap {
+      position: relative;
+      z-index: 2;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      max-width: 100%;
+    }
+    .stage-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: 999px;
+      background: var(--surface-bright);
+      border: 1px solid var(--outline-variant);
+      box-shadow: var(--shadow-2);
+    }
+    .stage-toolbar button,
+    .stage-toolbar .toolbar-select {
+      font-size: 12px;
+      line-height: 18px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--outline);
+      background: var(--surface-container-low);
+      color: var(--on-surface);
+      width: auto;
+    }
+    .stage-toolbar button:hover:not(:disabled),
+    .stage-toolbar .toolbar-select:hover:not(:disabled) {
+      background: var(--surface-container-high);
+    }
+    .stage-toolbar button:disabled,
+    .stage-toolbar .toolbar-select:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .quick-text-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: var(--surface-bright);
+      border: 1px solid var(--outline);
+      box-shadow: var(--shadow-2);
+      max-width: 100%;
+    }
+    .quick-text-bar input {
+      width: 210px;
+      max-width: 60vw;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 13px;
+    }
+    .quick-text-bar button {
+      font-size: 12px;
+      padding: 4px 12px;
+    }
+    .caption-prompt { margin-top: 4px; }
+    .badge-ground {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--ok-container);
+      color: var(--on-ok-container);
+    }
+    .grounding-sources {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      margin-top: 6px;
+      font-size: 12px;
+    }
+    .sources-label {
+      color: var(--on-surface-variant);
+      font-weight: 500;
+    }
+    .source-pill {
+      display: inline-block;
+      max-width: 220px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: var(--surface-container);
+      border: 1px solid var(--outline-variant);
+      color: var(--primary);
+      text-decoration: none;
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .source-pill:hover {
+      background: var(--surface-container-high);
+      text-decoration: underline;
+    }
+    .schema-inspector {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid var(--outline-variant);
+    }
+    .schema-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 320px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .schema-item {
+      background: var(--surface-bright);
+      border: 1px solid var(--outline-variant);
+      border-radius: var(--radius-s);
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    .schema-item > summary {
+      font-weight: 500;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .schema-title {
+      color: var(--on-surface-variant);
+      font-weight: 400;
+    }
+    .schema-flags {
+      display: inline-flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .schema-flags .flag {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-container-high);
+      color: var(--on-surface-variant);
+    }
+    .schema-flags .warn-flag {
+      background: var(--warn-container);
+      color: var(--on-warn-container);
+    }
+    .schema-desc {
+      margin: 6px 0;
+      color: var(--on-surface-variant);
+    }
+    .schema-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--on-surface-variant);
+      margin-top: 6px;
     }
     .empty-upload input, .upload-cta input {
       position: absolute;

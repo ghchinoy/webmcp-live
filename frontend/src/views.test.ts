@@ -512,4 +512,121 @@ describe('Luminous 0.15–0.19 patterns in webmcp-lab', () => {
     revokeSpy.mockRestore();
     el.remove();
   });
+
+  it('supports zero-key sample image, floating stage toolbar via WebMCP, grounding pills, sample tool args, and schema inspector', async () => {
+    const el = document.createElement('webmcp-lab') as WebmcpLab;
+    document.body.append(el);
+    await vi.waitFor(() =>
+      expect(el.host.isRegistered('crop_image')).toBe(true),
+    );
+    await el.board.clear();
+    await el.updateComplete;
+    const root = el.shadowRoot!;
+
+    // 1. Sample image CTA works locally with zero API key and reveals the floating stage toolbar.
+    const sampleBtn = root.querySelector<HTMLButtonElement>(
+      'button.empty-sample',
+    );
+    expect(sampleBtn).not.toBeNull();
+    sampleBtn!.click();
+    await vi.waitFor(() => expect(el.board.list()).toHaveLength(1));
+    await el.updateComplete;
+    expect(el.board.list()[0].name).toBe('harbor-dusk.png');
+    expect(el.board.list()[0].width).toBe(960);
+    expect(el.board.list()[0].height).toBe(720);
+
+    // 2. Floating toolbar buttons execute WebMCP tools on OffscreenCanvas.
+    const toolbar = root.querySelector<HTMLElement>(
+      '.stage-toolbar[role="toolbar"]',
+    );
+    expect(toolbar).not.toBeNull();
+    const cropBtn = [...toolbar!.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Crop 1:1'),
+    )!;
+    cropBtn.click();
+    await vi.waitFor(() => expect(el.board.list()).toHaveLength(2));
+    expect(el.board.list()[1]).toMatchObject({
+      source: 'crop_image',
+      width: 720,
+      height: 720,
+    });
+    expect(el.ffmpeg.firstLoadMs).toBeNull();
+
+    // 3. Inline Add text bar works through add_text.
+    const textToggle = [...toolbar!.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('Add text'),
+    )!;
+    textToggle.click();
+    await el.updateComplete;
+    const textInput = root.querySelector<HTMLInputElement>(
+      '.quick-text-bar input',
+    )!;
+    textInput.value = 'Harbor Nights';
+    textInput.dispatchEvent(new Event('input'));
+    await el.updateComplete;
+    root
+      .querySelector<HTMLFormElement>('.quick-text-bar')!
+      .dispatchEvent(new Event('submit', { cancelable: true }));
+    await vi.waitFor(() => expect(el.board.list()).toHaveLength(3));
+    expect(el.board.list()[2].source).toBe('add_text');
+
+    // 4. Grounding badge + sanitized HTTP(S) source pills render in stage caption.
+    await el.board.add({
+      mimeType: 'image/png',
+      blob: el.board.list()[0].blob,
+      width: 960,
+      height: 720,
+      source: 'generate_image',
+      parents: [],
+      prompt: 'Sagrada Familia at sunset',
+      model: 'gemini-nano-banana-2.1',
+      quality: 'fast',
+      grounded: true,
+      grounding: {
+        web_queries: ['Sagrada Familia Barcelona'],
+        sources: [
+          { title: 'Official Basilica', uri: 'https://sagradafamilia.org' },
+          { title: 'Blocked XSS', uri: 'javascript:alert(1)' },
+        ],
+      },
+    });
+    await el.updateComplete;
+    expect(root.querySelector('.badge-ground')?.textContent).toContain(
+      'Search-grounded',
+    );
+    const pills = [...root.querySelectorAll<HTMLAnchorElement>('.source-pill')];
+    expect(pills).toHaveLength(1);
+    expect(pills[0].href).toBe('https://sagradafamilia.org/');
+    expect(pills[0].textContent).toBe('Official Basilica');
+
+    // 5. Run a tool by hand updates sample JSON args on tool change, and schema inspector lists all 17 tools.
+    const manualSelect = root.querySelector<HTMLSelectElement>(
+      'select[aria-label="Tool"]',
+    )!;
+    const manualArea = root.querySelector<HTMLTextAreaElement>(
+      'textarea[aria-label="Arguments (JSON)"]',
+    )!;
+    manualSelect.value = 'rotate_flip_image';
+    manualSelect.dispatchEvent(new Event('change'));
+    await el.updateComplete;
+    expect(manualArea.value).toContain('"rotate"');
+    expect(
+      root.querySelectorAll('.schema-inspector .schema-item'),
+    ).toHaveLength(17);
+
+    // 6. Axe WCAG 2.1 A/AA check with floating toolbar + grounded source pills in light & dark themes.
+    for (const theme of ['light', 'dark'] as const) {
+      document.documentElement.dataset.theme = theme;
+      await new Promise((r) => requestAnimationFrame(r));
+      const res = await axe.run(document.body, {
+        runOnly: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'],
+      });
+      expect(res.violations, `${theme} toolbar + grounding violations`).toEqual(
+        [],
+      );
+    }
+
+    await el.board.clear();
+    el.remove();
+  });
 });

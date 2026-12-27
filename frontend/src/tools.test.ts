@@ -16,7 +16,8 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Board } from './board';
-import { decodeImageSizes } from './media';
+import { FfmpegRunner } from './ffmpeg';
+import { decodeImageSizes, parseImageHeaderSize } from './media';
 import {
   context,
   freshBoard,
@@ -157,6 +158,72 @@ describe('tools (real ffmpeg.wasm)', () => {
       await mp4.asset!.blob.slice(4, 8).arrayBuffer(),
     );
     expect(String.fromCharCode(...head)).toBe('ftyp');
+  });
+
+  it('runs basic geometry, collage, and convert tools on OffscreenCanvas without loading ffmpeg.wasm', async () => {
+    const a = await seed(64, 48);
+    const b = await board.add({
+      mimeType: 'image/png',
+      blob: await testPng(48, 48),
+      width: 48,
+      height: 48,
+      source: 'upload',
+      parents: [],
+    });
+    const coldFfmpeg = new FfmpegRunner();
+    const ctx = { ...context(board), ffmpeg: coldFfmpeg };
+    const cropped = await tool('crop_image').execute(
+      { asset_id: a.id, aspect_ratio: '1:1' },
+      ctx,
+    );
+    expect(cropped.result).toMatchObject({ width: 48, height: 48 });
+    expect(typeof cropped.result.canvas_ms).toBe('number');
+
+    const resized = await tool('resize_image').execute(
+      { asset_id: a.id, scale: 0.5 },
+      ctx,
+    );
+    expect(resized.result).toMatchObject({ width: 32, height: 24 });
+
+    const rotated = await tool('rotate_flip_image').execute(
+      { asset_id: a.id, rotate: 90 },
+      ctx,
+    );
+    expect(rotated.result).toMatchObject({ width: 48, height: 64 });
+
+    const combined = await tool('combine_images').execute(
+      { asset_ids: [a.id, b.id], layout: 'horizontal', cell_size: 128 },
+      ctx,
+    );
+    expect(combined.result).toMatchObject({ width: 298, height: 128 });
+
+    const converted = await tool('convert_image').execute(
+      { asset_id: a.id, format: 'webp', quality: 80 },
+      ctx,
+    );
+    expect(converted.result).toMatchObject({ mime_type: 'image/webp' });
+    expect(coldFfmpeg.firstLoadMs).toBeNull();
+  });
+
+  it('parses PNG, JPEG, WebP, and GIF dimensions from headers without full decode', async () => {
+    const c = new OffscreenCanvas(90, 54);
+    c.getContext('2d')!.fillRect(0, 0, 90, 54);
+    for (const type of ['image/png', 'image/jpeg', 'image/webp'] as const) {
+      const blob = await c.convertToBlob({ type, quality: 0.85 });
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      expect(parseImageHeaderSize(bytes), type).toEqual({
+        width: 90,
+        height: 54,
+      });
+    }
+    // Minimal GIF89a header: 320x240 little-endian at bytes 6..9.
+    const gifHeader = new Uint8Array([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x40, 0x01, 0xf0, 0x00,
+    ]);
+    expect(parseImageHeaderSize(gifHeader)).toEqual({
+      width: 320,
+      height: 240,
+    });
   });
 
   it('draws text with canvas', async () => {
@@ -1064,6 +1131,13 @@ describe('WebMCP tool schema hygiene', () => {
           model: 'gemini-nano-banana-2.1',
           millis: 42,
           grounded: true,
+          grounding: {
+            web_queries: ['Sagrada Familia'],
+            sources: [
+              { title: 'Official Site', uri: 'https://sagradafamilia.org' },
+              { title: 'Bad Link', uri: 'javascript:alert(1)' },
+            ],
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
@@ -1075,6 +1149,15 @@ describe('WebMCP tool schema hygiene', () => {
     );
     expect(bodies[0].ground_with_search).toBe(true);
     expect(groundedOut.grounded).toBe(true);
+    const groundedGrounding = groundedOut.grounding as {
+      sources?: { uri: string }[];
+    };
+    expect(groundedGrounding.sources).toEqual([
+      { title: 'Official Site', uri: 'https://sagradafamilia.org' },
+    ]);
+    expect(board.get(String(groundedOut.asset_id))?.grounding).toEqual(
+      groundedOut.grounding,
+    );
     await runAndCheck(
       'edit_image',
       { instruction: 'match sunset', ground_with_search: false },

@@ -211,7 +211,7 @@ Then verify in **Chrome** with `chrome://flags/#enable-webmcp-testing` **disable
 1. Open `https://studio.example.com`.
 2. Open **DevTools → Application → Frames → top → Origin Trials**.
 3. Confirm **WebMCP** shows status **`Enabled`** (Chrome explicitly reports `WrongOrigin` or `Expired` if the token does not match the CNAME).
-4. In the DevTools Console, confirm `'modelContext' in navigator` (or `navigator.modelContext`) is truthy.
+4. In the DevTools Console, confirm `'modelContext' in document` (or `document.modelContext`, or `window.toolManager` on newer spec builds) is truthy.
 
 ### 5.3 Verify origin enforcement (`ALLOWED_ORIGINS` / same-origin gate)
 

@@ -386,13 +386,16 @@ export function animationJob(
   const seconds = num(opts.seconds_per_frame, 'seconds_per_frame', 0.1, 5, 0.8);
   const width = even(num(opts.width, 'width', 128, 1280, 512));
   const height = even(num(opts.height, 'height', 128, 1280, width));
+  const fps = 12;
+  const repeatCount = Math.max(1, Math.round(seconds * fps));
   const inputs = mimeTypes.map((m, i) => `in${i}.${extFor(m)}`);
   const args: string[] = [];
-  for (const f of inputs)
-    args.push('-loop', '1', '-t', seconds.toFixed(2), '-i', f);
+  for (const f of inputs) args.push('-i', f);
+  // Scale and pad each static input once before cloning frames, avoiding
+  // redundant per-frame software scaling inside ffmpeg.wasm.
   const parts = inputs.map(
     (_, i) =>
-      `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=12,format=yuv420p[v${i}]`,
+      `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,loop=loop=${repeatCount - 1}:size=1:start=0,setpts=N/(${fps}*TB)[v${i}]`,
   );
   const labels = inputs.map((_, i) => `[v${i}]`).join('');
   parts.push(`${labels}concat=n=${n}:v=1:a=0[cat]`);

@@ -1618,3 +1618,89 @@ func TestStructuredTelemetryAdditions(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractImageGrounding(t *testing.T) {
+	if got := extractImageGrounding(nil); got != nil {
+		t.Fatalf("extractImageGrounding(nil) = %+v, want nil", got)
+	}
+	if got := extractImageGrounding(&genai.GroundingMetadata{}); got != nil {
+		t.Fatalf("extractImageGrounding(empty) = %+v, want nil", got)
+	}
+
+	gm := &genai.GroundingMetadata{
+		WebSearchQueries: []string{"  Sagrada Familia facade  ", "sagrada familia facade", "Gaudi Barcelona"},
+		ImageSearchQueries: []string{
+			"q1", "q2", "q3", "q4", "q5", "q6", "q7-dropped",
+		},
+		GroundingChunks: []*genai.GroundingChunk{
+			nil,
+			{Web: &genai.GroundingChunkWeb{Title: "Sagrada Familia", URI: "https://sagradafamilia.org/en/", Domain: "sagradafamilia.org"}},
+			{Web: &genai.GroundingChunkWeb{Title: "Duplicate", URI: "https://sagradafamilia.org/en/"}},
+			{Web: &genai.GroundingChunkWeb{Title: "XSS attempt", URI: "javascript:alert(1)"}},
+			{Web: &genai.GroundingChunkWeb{Title: "Data URI", URI: "data:text/html,hi"}},
+			{Web: &genai.GroundingChunkWeb{Title: "Relative", URI: "/local/path"}},
+			{Image: &genai.GroundingChunkImage{Title: "Arch Photo", SourceURI: "https://example.com/arch", ImageURI: "https://cdn.example.com/arch.jpg"}},
+			{Image: &genai.GroundingChunkImage{Domain: "images.example.org", ImageURI: "https://images.example.org/pic.png"}},
+		},
+	}
+
+	got := extractImageGrounding(gm)
+	if got == nil {
+		t.Fatal("extractImageGrounding returned nil, want populated grounding")
+	}
+	if len(got.WebQueries) != 2 || got.WebQueries[0] != "Sagrada Familia facade" || got.WebQueries[1] != "Gaudi Barcelona" {
+		t.Errorf("WebQueries = %#v", got.WebQueries)
+	}
+	if len(got.ImageQueries) != maxGroundingQueries {
+		t.Errorf("ImageQueries len = %d, want %d", len(got.ImageQueries), maxGroundingQueries)
+	}
+	if len(got.Sources) != 3 {
+		t.Fatalf("Sources = %#v, want 3 sanitized deduplicated HTTP(S) sources", got.Sources)
+	}
+	if got.Sources[0].URI != "https://sagradafamilia.org/en/" || got.Sources[0].Title != "Sagrada Familia" {
+		t.Errorf("Sources[0] = %+v", got.Sources[0])
+	}
+	if got.Sources[1].URI != "https://example.com/arch" || got.Sources[1].Title != "Arch Photo" {
+		t.Errorf("Sources[1] = %+v", got.Sources[1])
+	}
+	if got.Sources[2].URI != "https://images.example.org/pic.png" || got.Sources[2].Title != "images.example.org" {
+		t.Errorf("Sources[2] = %+v", got.Sources[2])
+	}
+}
+
+func TestImageGenerate_ReturnsGrounding(t *testing.T) {
+	svc := &imageService{
+		authMode:       authModeBYOK,
+		allowClientKey: true,
+		model:          "gemini-nano-banana-2.1",
+		generateWithOpts: func(_ context.Context, _ string, _ string, _ []*genai.Part, opts imageGenerateOptions) (imageGenerateResult, error) {
+			if !opts.GroundWithSearch {
+				t.Errorf("GroundWithSearch = false, want true")
+			}
+			return imageGenerateResult{
+				Blob:            &genai.Blob{MIMEType: "image/png", Data: []byte("png-bytes")},
+				Grounded:        true,
+				GroundingChunks: 1,
+				Grounding: &imageGrounding{
+					WebQueries: []string{"Golden Gate Bridge"},
+					Sources:    []imageGroundingSource{{Title: "NPS", URI: "https://www.nps.gov/goga"}},
+				},
+			}, nil
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/images/generate", strings.NewReader(`{"prompt":"Golden Gate Bridge","ground_with_search":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(apiKeyHeader, "AIza-test-key")
+	w := httptest.NewRecorder()
+	svc.handleGenerate(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	var resp imageResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if !resp.Grounded || resp.Grounding == nil || len(resp.Grounding.Sources) != 1 || resp.Grounding.Sources[0].URI != "https://www.nps.gov/goga" {
+		t.Errorf("resp = %+v, want grounded with NPS source", resp)
+	}
+}
