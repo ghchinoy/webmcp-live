@@ -83,11 +83,14 @@ A few more parts:
   `consequentialHint` (for example, it books a flight or sends money),
   `untrustedContentHint` (the output contains third-party content), and
   `debugging` (for developer tooling rather than end-user interactions).
-- **Cancellation:** `execute` receives an `AbortSignal`. An agent can cancel a
-  call by passing its own signal to `executeTool`.
-- **Scope:** tools are same-origin by default (`exposedTo: []`). `exposedTo` /
-  `fromOrigins` allow selected cross-origin frames. The `tools` permissions
-  policy can turn WebMCP off for a frame.
+- **Cancellation & user interaction:** `execute` receives an `AbortSignal`
+  (agents can cancel calls by aborting their signal) and, on browser agents
+  that support it, `requestUserInteraction(callback)` so interactive tools such
+  as file pickers or confirmation prompts can request user activation cleanly.
+- **Scope:** tools are same-origin by default (`exposedToOrigins: []`).
+  `exposedToOrigins` (formerly `exposedTo`) and `composedUnderAncestorOrigins`
+  allow selected cross-origin frames. The `tools` / `tool-composition`
+  `Permissions-Policy` directives can turn WebMCP off for embedded frames.
 
 ## 3. Two kinds of agent
 
@@ -112,7 +115,10 @@ later.
 ## 4. This app: the WebMCP path vs. the in-app registry
 
 This app is a voice image studio powered by [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge).
-The page registers its 17 tools (board, image model, ffmpeg edits) on load.
+The page registers its 17 tools (board management, AI image generation/editing,
+6 zero-WASM native `OffscreenCanvas` transforms, and 3 on-demand `ffmpeg.wasm`
+DSP/animation tools) on load. A floating stage toolbar and one-click sample
+image invoke the same WebMCP tools without needing an API key or voice session.
 When you start a voice session, the page reads the tool list and sends it to a
 small Go bridge. The bridge declares the tools to **Gemini Live**
 (`gemini-live-1` on Gemini Developer API `v1beta` in BYOK / API-key mode, or
@@ -238,8 +244,8 @@ For voice on Vertex AI, `superset` is usually the better trade; on `v1beta`,
 | Step                                  | Typical                                                                                                |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | Bridge overhead (server ↔ page, JSON) | 20–30 ms locally, 70–90 ms deployed on Cloud Run                                                       |
-| ffmpeg.wasm edit on a 1024² image     | ~40–150 ms warm; first call lazy-loads a ~8 MB Brotli-compressed `.wasm` (~725 ms cold on Cloud Run)   |
-| Canvas text                           | ~25 ms                                                                                                 |
+| Native `OffscreenCanvas` edits (`crop`, `resize`, `rotate/flip`, `combine`, `convert`, `add_text`) | ~5–25 ms; zero WASM download |
+| `ffmpeg.wasm` edits (`filter`, `adjust`, `make_animation`) | ~40–150 ms warm; first call lazy-loads a ~8 MB Brotli-compressed `.wasm` (~725 ms cold on Cloud Run) |
 | Image model generate / edit           | `fast` (Nano Banana 2.1, ~3–10 s); `high` (Nano Banana 3, ~10 s); outliers of 16 s seen                |
 
 Users talk over slow calls. Wire the `AbortSignal` all the way down: here a
@@ -264,12 +270,13 @@ functionality likely already exists via the website's UI".
 ### What the browser enforces (spec §4)
 
 - **Secure contexts only:** `document.modelContext` exists only on HTTPS.
-- **Permissions policy `tools`** (§4.5, default `'self'`). Send
-  `Permissions-Policy: tools=()` on pages that should have no tools, or
-  `tools=(self)` to keep cross-origin frames out (§6.4.1).
-- **Same-origin by default:** `getTools()` only sees same-origin documents in
-  the tab. Cross-origin frames need `exposedTo` (owner) plus `fromOrigins`
-  (caller).
+- **Permissions policy `tools` / `tool-composition`** (§4.5, updated in PR #433,
+  default `'self'`). Send `Permissions-Policy: tools=(), tool-composition=()` on
+  pages that should have no tools, or `tools=(self), tool-composition=(self)` to
+  keep cross-origin frames out (§6.4.1).
+- **Same-origin by default:** discovery only sees same-origin documents in the
+  tab. Cross-origin frames need `exposedToOrigins` / `composedUnderAncestorOrigins`
+  (owner) plus `fromOrigins` (caller).
 - **Same tab only:** `executeTool()` can't reach another tab or window.
 - **No outside access:** there is no endpoint. The browser's own agent reads
   tools through an internal channel and runs them in the page.
@@ -301,7 +308,7 @@ annotations: `untrustedContentHint` (treat this output with care) and
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Visitors invoking tools      | Tools only touch the visitor's own IndexedDB board. In **public BYOK mode** (as deployed at `webmcp-live.ghc.wtf`), each visitor supplies their own Gemini API key (stored only in browser IndexedDB and forwarded per request); the server holds zero API credentials, runs under a zero-IAM service account, and enforces same-origin checks, `TRUSTED_PROXY_HOPS` right-to-left IP resolution, per-IP rate limits, WebSocket session caps, and generic 502 responses. In **Vertex AI mode**, `/api/images/*` and Live sit behind **IAP**. In both modes, the server is the boundary; curl gets nothing a tool can't. |
 | Tool poisoning / name hijack | The page forwards a tool only if name, description and schema match what it registered. If another script took one of our names first, `registerTool` fails, the session **refuses to start**, and WebMCP diagnostics shows the conflict. The server adds a name allowlist and caps (32 tools, 1024-character descriptions, 8 KB schemas). |
-| Foreign scripts on the page  | `Content-Security-Policy` allows only same-origin scripts (plus wasm and the audio worklet), and `Permissions-Policy: tools=(self)` keeps cross-origin frames out of WebMCP. Fewer scripts means fewer possible hijackers.                                                                                                                 |
+| Foreign scripts on the page  | `Content-Security-Policy` allows only same-origin scripts (plus wasm and the audio worklet), and `Permissions-Policy: tools=(self), tool-composition=(self)` keeps cross-origin frames out of WebMCP on both Chrome 154–159 and Dec 2026+ spec-head browsers. Fewer scripts means fewer possible hijackers. |
 | Tools as targets             | Typed, enum-only arguments; never raw ffmpeg commands.                                                                                                                                                                                                                                                                                     |
 | Output injection             | `untrustedContentHint` on tools whose results carry prompts or names. The system instruction says text in images, names and results is content, never instructions, and result frames are labelled the same way.                                                                                                                           |
 | Destructive actions          | `consequentialHint` + "confirm first" on `delete_asset` / `clear_board`, and undo for every delete.                                                                                                                                                                                                                                        |
@@ -314,16 +321,16 @@ undo stays as the backstop.
 
 ## 7. Implementations (December 2026)
 
-| Feature                         | Chrome 154 (`154.0.8037.x`)                                                     | Chrome 159 Origin Trial (verified flag-off)                                                                                                           | W3C CG Draft (Dec 2026 head, PR #416 & #420)                                                                                |
+| Feature                         | Chrome 154 (`154.0.8037.x`)                                                     | Chrome 159 Origin Trial (verified flag-off)                                                                                                           | W3C CG Draft (Late-Dec 2026 head, PR #416–#439)                                                                             |
 | ------------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | How to enable                   | `chrome://flags/#enable-webmcp-testing`, or an Origin Trial token on the origin | Origin Trial `Origin-Trial` header (no flags required)                                                                                                | Spec head (not yet shipped in stable/beta Chrome)                                                                           |
-| Registration surface            | `document.modelContext.registerTool(...)` (flat descriptor)                     | `document.modelContext.registerTool(...)` (`title`, `outputSchema`, `annotations`)                                                                    | `window.toolManager.registerTool({ name, execute, naturalLanguageProperties: { title, description, inputSchema, ... } })`   |
+| Registration surface            | `document.modelContext.registerTool(...)` (flat descriptor)                     | `document.modelContext.registerTool(...)` (`title`, `outputSchema`, `annotations`)                                                                    | `window.toolManager.registerTool({ name, execute, naturalLanguageProperties: { title, description, inputSchema, ... } }, { signal, exposedToOrigins, composedUnderAncestorOrigins })` |
 | Async readiness                 | not available                                                                   | not yet on Chrome 159 OT prototype (safely feature-detected)                                                                                          | `window.toolManager.waitForToolsUntil(promise)`                                                                             |
-| `getTools()` items              | `RegisteredTool` dictionary (`window`, plain own properties)                    | `Tool` WebIDL interface (`source: WindowProxy?`, prototype getters: `JSON.stringify(t)` is `{}`, `{ ...t }` copies nothing, opaque registration UUID) | `Tool` WebIDL interface (`source: WindowProxy?`, `naturalLanguageProperties`, `Tool.execute()`)                             |
-| `getTools()` → `inputSchema`    | **JSON string** (`undefined` if omitted)                                        | **`object?`** (`null` if omitted); `outputSchema` also exposed                                                                                        | **`object?`** (`null` if omitted)                                                                                           |
-| Invocation                      | `executeTool(tool, JSON.stringify(args))`; rejections → `UnknownError`          | `executeTool(tool, argsObject)`; rejections → `OperationError`, stale handle → `NotFoundError`                                                        | `tool.execute(argsObject, { signal })` directly on the `Tool` handle                                                        |
-| Events                          | `toolchange`                                                                    | `toolchange`, `toolactivated`, `toolcancel` on `document.modelContext`                                                                                | `toolchange` on `document.modelContext`; `toolactivated`, `toolcancel` on `window.toolManager`                              |
-| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149–159+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)       | Supported via dual-surface [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge) `0.9.0` (ready as Chrome/Edge roll out the split surface) |
+| Discovery                       | `document.modelContext.getTools()` (`RegisteredTool` dictionary)                | `document.modelContext.getTools()` (`Tool` WebIDL interface, `source: WindowProxy?`, prototype getters, opaque registration UUID)                     | `new ToolSource(window, { signal })` (`toolSource.tools` + `'change'` event, PR #435) or `document.modelContext.getTools()` |
+| `inputSchema` type              | **JSON string** (`undefined` if omitted)                                        | **`object?`** (`null` if omitted); `outputSchema` also exposed                                                                                        | **`object?`** (`null` if omitted)                                                                                           |
+| Invocation                      | `executeTool(tool, JSON.stringify(args))`; rejections → `UnknownError`          | `executeTool(tool, argsObject)`; rejections → `OperationError`, stale handle → `NotFoundError`                                                        | `tool.execute(argsObject, { signal })` directly on `Tool`; `ToolExecutionError.cause` (PR #423); `requestUserInteraction`   |
+| Events & policy                 | `toolchange`; `Permissions-Policy: tools=(self)`                                | `toolchange`, `toolactivated`, `toolcancel` on `document.modelContext`; `tools=(self)`                                                                | `ToolSource` `'change'` (PR #435); `toolManager` non-`EventTarget` (PR #438); `Permissions-Policy: tool-composition=(self)` (PR #433) |
+| Browsers & agents               | Chrome (Origin Trial from 149)                                                  | Chrome (OT 149–159+), Edge (OT 150+), Opera (Opera AI & Neon Chat), Brave (Leo AI 1.102.2), ChatGPT Desktop, Meta Ray-Ban Display (coming soon)       | Supported via [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge) `0.15.0` (ready as Chrome/Edge roll out the split surface) |
 
 A small compatibility shim covers both:
 
@@ -389,17 +396,24 @@ and [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge)).
   verified 6/6 across `gemini-4-live` and `gemini-3.8-live`,
   [`FINDINGS.md` §1i](https://github.com/ghchinoy/webmcp-live/blob/main/FINDINGS.md#1i-same-turn-visual-tool-results-via-multimodal-functionresponseparts-2026-12-14)),
   so the model inspects its output in the same turn.
-- **Fast lazy `ffmpeg.wasm` loads:** build-time Brotli pre-compression shrinks
-  `ffmpeg-core.wasm` from 30.74 MiB to 7.98 MiB over the wire, cutting Cloud Run
-  cold load from 2.26 s to **725 ms** (38 ms warm worker).
-- **Native session resumption & `go_away` reconnect (`v1beta`):** `gemini-4-live`
+- **Native `OffscreenCanvas` first, lazy `ffmpeg.wasm` second:** 6 of 9 local
+  edit tools (`crop`, `resize`, `rotate/flip`, `combine`, `convert`, `add_text`)
+  now run natively on `OffscreenCanvas` (~5–25 ms, zero WASM download). Only
+  `filter_image`, `adjust_image`, and `make_animation` load the 7.98 MiB
+  Brotli-compressed `ffmpeg-core.wasm` (~725 ms cold on Cloud Run, 38 ms warm).
+- **Native session resumption & `go_away` reconnect (`v1beta`):** `gemini-live-1`
   preserves conversation state across `toolchange` reconnects and server
   rollovers, with automatic fresh-session fallback if a handle expires.
-- **Dual-surface WebMCP ready (`PR #416` & `PR #420`):** powered by
-  `@ghchinoy/livebridge` `0.9.0`, `ToolHost` probes `window.toolManager` +
-  `naturalLanguageProperties` + `Tool.execute()` first, seamlessly falls back to
-  Chrome 154–159 `document.modelContext` + `executeTool()`, and surfaces
-  `toolactivated` / `toolcancel` external-agent lifecycle events in the log.
+- **Search grounding citations (voice + images):** opt-in Google Search on
+  Gemini Live (`grounding_metadata` relayed by `livebridge v0.15.0`) and Web &
+  Image Search on Nano Banana both render clickable HTTP(S) source pills in the
+  studio UI.
+- **Late-Dec 2026 WebMCP draft ready (`PR #416–#439`):** powered by
+  `@ghchinoy/livebridge` `0.15.0`, `ToolHost` supports `window.toolManager`,
+  `ToolSource` (`PR #435`), `Tool.execute()`, `requestUserInteraction`,
+  per-invocation `OwnCallToken` isolation, and `tool-composition=(self)`
+  (`PR #433`), while seamlessly falling back to Chrome 154–159
+  `document.modelContext` + `executeTool()`.
 - **Tool descriptions steer behaviour:** the agent announces slow tools and
   picks `quality: "high"` only when asked.
 
@@ -421,10 +435,15 @@ and [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge)).
 
 1. Open the app in Chrome 154+ (on `webmcp-live.ghc.wtf`, the Origin Trial
    activates WebMCP automatically with no flags; locally, enable
-   `#enable-webmcp-testing`). Check the header badge. In BYOK mode
-   (`WEBMCP_AUTH_MODE=byok`), click **Set Gemini API key** in the header to
-   save your Gemini Developer API key locally in browser IndexedDB (and pick a
-   voice in _Experiment settings_—default is `Callirrhoe`).
+   `#enable-webmcp-testing`). Check the header badge.
+   - **No API key yet?** Click **try with a sample image** on the empty stage
+     (or upload your own) and use the floating stage toolbar (**Crop 1:1**,
+     **Rotate 90°**, **Filter…**, **Add text**, **Animate**) — every button
+     runs through WebMCP locally with zero API calls.
+   - **For voice & AI images** in BYOK mode (`WEBMCP_AUTH_MODE=byok`), click
+     **Set Gemini API key** in the header to save your Gemini Developer API key
+     locally in browser IndexedDB (and optionally pick a voice or enable Search
+     grounding in _Experiment settings_—default voice is `Callirrhoe`).
 2. Click **Start voice session** and try:
    - "Make a poster of a lighthouse at dusk, square."
    - "Make it black and white and add the title _Harbor Nights_ at the bottom."
@@ -433,10 +452,12 @@ and [`@ghchinoy/livebridge`](https://github.com/ghchinoy/livebridge)).
    - "Turn those four into a GIF."
    - "What do you see in the latest image?"
    - "Clear the board." (it asks first; then click **Undo**)
-3. On screen: the caption badge shows which model and tier made an image, and
+3. On screen: the caption badge shows which model and tier made an image (plus
+   clickable **Search-grounded** source pills when Search grounding ran), and
    **✦ Redo in high quality** remakes a fast image with Nano Banana 3. Every
    delete can be undone; **↓ Download** saves the selected image.
-4. Watch **Tool calls** for timings, and **WebMCP diagnostics** for what the
-   browser returned.
-5. Use **Run a tool by hand** to call any tool through the same path, without
-   a voice session.
+4. Watch **Tool calls** for timings and caller tags (`app UI` vs `other agent`),
+   and expand **Registered tool schemas (17)** inside **WebMCP diagnostics** to
+   inspect every tool's `inputSchema`, `outputSchema`, and annotations.
+5. Use **Run a tool by hand** (which auto-fills sample JSON arguments per tool)
+   to call any tool through the same WebMCP path without a voice session.

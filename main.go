@@ -497,7 +497,7 @@ const contentSecurityPolicy = "default-src 'self'; " +
 func withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Permissions-Policy", "tools=(self)")
+		h.Set("Permissions-Policy", livebridge.DefaultWebmcpPermissionsPolicy+", "+livebridge.ToolCompositionPermissionsPolicy)
 		h.Set("Content-Security-Policy", contentSecurityPolicy)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")

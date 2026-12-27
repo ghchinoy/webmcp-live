@@ -45,6 +45,7 @@ import {
   decodeImageSizes,
   imageSize,
 } from './media';
+import type { WebmcpUserInteractionCallback } from './registry';
 
 /** What a tool returns: small JSON for the model, plus the result asset. */
 export interface ToolOutput {
@@ -59,6 +60,8 @@ export interface ToolContext {
   signal: AbortSignal;
   fetch: typeof fetch;
   pickFiles?: (prompt?: string, signal?: AbortSignal) => Promise<File[]>;
+  /** Browser-provided WebMCP user-interaction wrapper for gesture-gated prompts. */
+  requestUserInteraction?: WebmcpUserInteractionCallback;
   /** Default Web & Image Search grounding toggle from Experiment settings. */
   groundImageSearch?: () => boolean;
 }
@@ -830,7 +833,10 @@ export const TOOLS: ToolDef[] = [
           ? args.prompt.trim().slice(0, 160)
           : undefined;
       const run = (async (): Promise<ToolOutput> => {
-        const files = await ctx.pickFiles!(msg, ctx.signal);
+        const pick = () => ctx.pickFiles!(msg, ctx.signal);
+        const files = ctx.requestUserInteraction
+          ? await ctx.requestUserInteraction(pick)
+          : await pick();
         const valid = files.filter((f) =>
           /^image\/(png|jpeg|webp)$/.test(f.type),
         );

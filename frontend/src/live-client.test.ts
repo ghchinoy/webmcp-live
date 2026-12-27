@@ -626,4 +626,44 @@ describe('LiveClient', () => {
     live.stop();
     board.close();
   });
+
+  it('attaches sanitized grounding_metadata sources to model transcript turns', async () => {
+    const { live, sockets, board } = await setup([]);
+    // Grounding arrives before the model transcript chunk begins.
+    sockets[0].server({
+      type: 'grounding_metadata',
+      webSearchQueries: ['Golden Gate Bridge height'],
+      groundingChunks: [
+        {
+          web: {
+            title: 'Golden Gate Bridge',
+            uri: 'https://www.goldengate.org/',
+          },
+        },
+        {
+          web: {
+            title: 'Blocked XSS',
+            uri: 'javascript:alert(1)',
+          },
+        },
+      ],
+    });
+    sockets[0].server({
+      type: 'output_transcript',
+      text: 'The Golden Gate Bridge towers rise 746 feet.',
+      finished: true,
+    });
+    expect(live.transcript).toHaveLength(1);
+    expect(live.transcript[0].grounding).toEqual({
+      web_queries: ['Golden Gate Bridge height'],
+      sources: [
+        { title: 'Golden Gate Bridge', uri: 'https://www.goldengate.org/' },
+      ],
+    });
+    expect(
+      live.log.some((e) => e.text.includes('Grounded via Google Search')),
+    ).toBe(true);
+    live.stop();
+    board.close();
+  });
 });

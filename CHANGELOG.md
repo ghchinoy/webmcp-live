@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Added
+
+- **Live Voice Search Grounding Citations (`frontend/src/live-client.ts`, `frontend/src/app.ts`):**
+  - Handled `grounding_metadata` frames relayed by `livebridge v0.15.0`, extracting deduplicated, HTTP(S)-sanitized source links and search queries and rendering clickable source pills directly beneath grounded model transcript bubbles in the Conversation pane.
+- **Browser `requestUserInteraction` Forwarding (`frontend/src/registry.ts`, `frontend/src/tools.ts`, `frontend/src/app.ts`):**
+  - Forwarded `WebmcpToolHost`'s browser-supplied `requestUserInteraction` callback into `ToolContext` and wrapped `upload_image`'s file picker so external WebMCP callers get clean user-activation handling.
+
+### Changed
+
+- **Upgraded `livebridge` to `v0.15.0` (`go.mod`, `frontend/package.json`, `main.go`, `live.go`, `frontend/src/app.ts`, `docs/webmcp.md`):**
+  - Inherited per-call `OwnCallToken` outputMeta isolation, W3C WebMCP PR `#435` `ToolSource` discovery (with `this.host.close()` cleanup on unmount), PR `#439` `exposedToOrigins`/`composedUnderAncestorOrigins`, PR `#438` non-`EventTarget` `ToolManager` support, and PR `#423` `ToolExecutionError.cause` extraction.
+  - Updated `Permissions-Policy` in `main.go` to `tools=(self), tool-composition=(self)` (`livebridge.DefaultWebmcpPermissionsPolicy` + `livebridge.ToolCompositionPermissionsPolicy`, PR `#433`).
+  - Delegated non-`invalid_api_key` Live dial failures in `live.go` to `livebridge.ClassifyConnectError(err)` for accurate RFC 6455 close codes (`1003`/`1007`/`1008`/`1013`).
+  - Refreshed the **What is WebMCP?** tab (`docs/webmcp.md`) with late-December 2026 W3C WebMCP draft updates, the `OffscreenCanvas` vs `ffmpeg.wasm` split, Search grounding citations, and the zero-key sample image / floating toolbar walkthrough.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

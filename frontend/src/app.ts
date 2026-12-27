@@ -429,10 +429,11 @@ export class WebmcpLab extends LitElement {
   readonly board = new Board();
   readonly keyStore = new ApiKeyStore();
   readonly ffmpeg = new FfmpegRunner();
-  readonly host = new ToolHost((signal) => ({
+  readonly host = new ToolHost((signal, requestUserInteraction) => ({
     board: this.board,
     ffmpeg: this.ffmpeg,
     signal,
+    requestUserInteraction,
     fetch: withApiKeyHeader(
       (...a) => fetch(...a),
       () => (this.serverConfig?.allowClientKey ? this.savedApiKey : ''),
@@ -554,7 +555,7 @@ export class WebmcpLab extends LitElement {
     window.removeEventListener('keydown', this.onUndoKey);
     clearTimeout(this.undoTimer);
     this.live.stop();
-    this.host.unregisterAll();
+    this.host.close();
     for (const u of this.urls.values()) URL.revokeObjectURL(u);
   }
 
@@ -1353,7 +1354,33 @@ export class WebmcpLab extends LitElement {
         <aside ?hidden=${this.view !== 'lab'}>
           <section class="transcript" tabindex="0" aria-label="Conversation" aria-live="polite">
             ${live.transcript.length === 0 ? html`<p class="hint">Try: "Make a poster of a lighthouse at dusk, then add the title Harbor Nights."</p>` : nothing}
-            ${live.transcript.map((l) => html`<p class=${l.role} dir="auto">${renderProseWithBdi(l.text)}</p>`)}
+            ${live.transcript.map(
+              (l) => html`<div class="turn ${l.role}">
+                <p class=${l.role} dir="auto">${renderProseWithBdi(l.text)}</p>
+                ${
+                  l.role === 'model' && l.grounding?.sources?.length
+                    ? html`<div
+                        class="grounding-sources transcript-sources"
+                        aria-label="Live voice search sources"
+                      >
+                        ${l.grounding.sources
+                          .filter((s) => isSafeHttpUri(s.uri))
+                          .map(
+                            (s) =>
+                              html`<a
+                                class="source-pill"
+                                href=${s.uri}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title=${s.uri}
+                                >${sourceLabel(s.title, s.uri)}</a
+                              >`,
+                          )}
+                      </div>`
+                    : nothing
+                }
+              </div>`,
+            )}
           </section>
           <form
             @submit=${(e: Event) => {
@@ -2213,9 +2240,12 @@ export class WebmcpLab extends LitElement {
     .upload input { position: absolute; opacity: 0; width: 1px; height: 1px; }
     aside { display: flex; flex-direction: column; min-height: 0; background: var(--surface-bright); box-shadow: var(--shadow-1); overflow-y: auto; }
     .transcript { flex: 1; min-height: 160px; overflow-y: auto; padding: 12px; }
-    .transcript p { margin: 0 0 8px; padding: 8px 12px; border-radius: var(--radius-m); max-width: 90%; }
-    .transcript .user { background: var(--primary-container); color: var(--on-primary-container); margin-left: auto; }
-    .transcript .model { background: var(--surface-container); }
+    .transcript .turn { margin: 0 0 8px; max-width: 90%; }
+    .transcript .turn.user { margin-left: auto; }
+    .transcript p { margin: 0; padding: 8px 12px; border-radius: var(--radius-m); }
+    .transcript .user > p, .transcript p.user { background: var(--primary-container); color: var(--on-primary-container); }
+    .transcript .model > p, .transcript p.model { background: var(--surface-container); }
+    .transcript-sources { justify-content: flex-start; margin-top: 4px; }
     .hint { color: var(--on-surface-variant); }
     form { padding: 0 12px 12px; }
     form input, textarea, select { width: 100%; box-sizing: border-box; font: inherit; padding: 8px 10px; border: 1px solid var(--outline); border-radius: var(--radius-s); background: var(--surface-bright); color: var(--on-surface); }

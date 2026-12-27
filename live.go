@@ -350,12 +350,13 @@ func (b *liveBridge) handle(w http.ResponseWriter, r *http.Request) {
 			})
 			_ = ws.WriteClose(websocket.ClosePolicyViolation, "Invalid or expired Gemini API key")
 		} else {
+			closeCode, closeReason := livebridge.ClassifyConnectError(err)
 			_ = ws.WriteJSON(map[string]any{
 				"type":    "error",
 				"code":    "connect_failed",
-				"message": "Failed to connect to Gemini Live.",
+				"message": closeReason,
 			})
-			_ = ws.WriteClose(websocket.CloseInternalServerErr, "Failed to connect")
+			_ = ws.WriteClose(closeCode, closeReason)
 		}
 		// Give reverse proxies / browsers a brief moment to receive the error
 		// and close frames before defer closes the underlying TCP connection.

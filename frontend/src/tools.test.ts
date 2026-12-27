@@ -459,10 +459,15 @@ describe('tools (real ffmpeg.wasm)', () => {
     const pngBlob = await testPng(48, 36);
     const file = new File([pngBlob], 'style-ref.png', { type: 'image/png' });
     let gotPrompt: string | undefined;
+    let usedInteractionWrapper = false;
     const out = await tool('upload_image').execute(
       { prompt: 'Pick a style reference photo' },
       {
         ...context(board),
+        requestUserInteraction: async (cb) => {
+          usedInteractionWrapper = true;
+          return cb();
+        },
         pickFiles: async (p) => {
           gotPrompt = p;
           return [file];
@@ -470,6 +475,7 @@ describe('tools (real ffmpeg.wasm)', () => {
       },
     );
     expect(gotPrompt).toBe('Pick a style reference photo');
+    expect(usedInteractionWrapper).toBe(true);
     expect(out.result).toMatchObject({
       source: 'upload',
       width: 48,

@@ -614,7 +614,30 @@ describe('Luminous 0.15–0.19 patterns in webmcp-lab', () => {
       root.querySelectorAll('.schema-inspector .schema-item'),
     ).toHaveLength(17);
 
-    // 6. Axe WCAG 2.1 A/AA check with floating toolbar + grounded source pills in light & dark themes.
+    // 6. Live voice transcript grounding renders clickable sanitized HTTP(S) pills.
+    el.live.transcript.push({
+      role: 'model',
+      text: 'The Sagrada Familia towers reach 172.5 meters.',
+      finished: true,
+      grounding: {
+        web_queries: ['Sagrada Familia height'],
+        sources: [
+          { title: 'Basilica Info', uri: 'https://sagradafamilia.org/en/' },
+          { title: 'Bad Link', uri: 'javascript:alert(1)' },
+        ],
+      },
+    });
+    el.requestUpdate();
+    await el.updateComplete;
+    const voicePills = [
+      ...root.querySelectorAll<HTMLAnchorElement>(
+        '.transcript-sources .source-pill',
+      ),
+    ];
+    expect(voicePills).toHaveLength(1);
+    expect(voicePills[0].href).toBe('https://sagradafamilia.org/en/');
+
+    // 7. Axe WCAG 2.1 A/AA check with floating toolbar + grounded source pills in light & dark themes.
     for (const theme of ['light', 'dark'] as const) {
       document.documentElement.dataset.theme = theme;
       await new Promise((r) => requestAnimationFrame(r));

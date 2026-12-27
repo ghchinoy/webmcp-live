@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import type { Board } from './board';
+import type { Board, ImageGrounding, ImageGroundingSource } from './board';
 import { blobToDataURL, previewJpeg } from './media';
 import type { ToolHost, ToolResult } from './registry';
 
@@ -46,6 +46,7 @@ export interface TranscriptLine {
   role: 'user' | 'model';
   text: string;
   finished: boolean;
+  grounding?: ImageGrounding;
 }
 
 export interface LiveOptions {
@@ -80,10 +81,12 @@ export interface AudioIO {
 
 const CLOSE_REASONS: Record<number, string> = {
   1000: 'Session ended',
+  1003: 'Unsupported media or payload format',
   1007: 'The session configuration was rejected',
   1008: 'The session was rejected by server policy',
   1009: 'A message was too large',
   1011: 'Gemini Live disconnected',
+  1013: 'Gemini Live is temporarily rate-limited or busy',
 };
 
 /**
@@ -117,6 +120,7 @@ export class LiveClient extends EventTarget {
   private sentResumptionHandle = false;
   private goAwayTimer: ReturnType<typeof setTimeout> | null = null;
   private goAwayPending = false;
+  private pendingGrounding: ImageGrounding | null = null;
 
   constructor(
     host: ToolHost,
@@ -262,9 +266,14 @@ export class LiveClient extends EventTarget {
         );
         break;
       case 'interrupted':
+        this.pendingGrounding = null;
         this.audio.interrupt();
         break;
+      case 'grounding_metadata':
+        this.onGroundingMetadata(m);
+        break;
       case 'turn_complete':
+        this.pendingGrounding = null;
         for (const l of this.transcript) l.finished = true;
         this.changed();
         break;
@@ -461,11 +470,34 @@ export class LiveClient extends EventTarget {
 
   private teardown(): void {
     this.clearGoAwayTimer();
+    this.pendingGrounding = null;
     for (const ac of this.calls.values()) ac.abort();
     this.calls.clear();
     this.ws = null;
     this.audio.stopMic();
     this.audio.interrupt();
+  }
+
+  private onGroundingMetadata(m: ServerMessage): void {
+    const grounding = parseLiveGroundingMetadata(m);
+    if (!grounding) return;
+    const last = this.transcript.at(-1);
+    if (last && last.role === 'model' && (!last.finished || !last.grounding)) {
+      last.grounding = mergeGrounding(last.grounding, grounding);
+    } else {
+      this.pendingGrounding = mergeGrounding(
+        this.pendingGrounding ?? undefined,
+        grounding,
+      );
+    }
+    const sourceCount = grounding.sources?.length ?? 0;
+    const queryCount =
+      (grounding.web_queries?.length ?? 0) +
+      (grounding.image_queries?.length ?? 0);
+    this.addLog({
+      kind: 'info',
+      text: `Grounded via Google Search (${sourceCount} source${sourceCount === 1 ? '' : 's'}${queryCount ? `, ${queryCount} quer${queryCount === 1 ? 'y' : 'ies'}` : ''})`,
+    });
   }
 
   private appendTranscript(
@@ -477,8 +509,17 @@ export class LiveClient extends EventTarget {
     if (last && last.role === role && !last.finished) {
       last.text += text;
       last.finished = finished;
+      if (role === 'model' && this.pendingGrounding) {
+        last.grounding = mergeGrounding(last.grounding, this.pendingGrounding);
+        this.pendingGrounding = null;
+      }
     } else {
-      this.transcript.push({ role, text, finished });
+      const line: TranscriptLine = { role, text, finished };
+      if (role === 'model' && this.pendingGrounding) {
+        line.grounding = this.pendingGrounding;
+        this.pendingGrounding = null;
+      }
+      this.transcript.push(line);
       if (this.transcript.length > 200) this.transcript.shift();
     }
     this.changed();
@@ -499,6 +540,110 @@ export class LiveClient extends EventTarget {
   private changed(): void {
     this.dispatchEvent(new Event('change'));
   }
+}
+
+function parseLiveGroundingMetadata(m: ServerMessage): ImageGrounding | null {
+  const dedupeStrings = (raw: unknown, max: number): string[] => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of raw) {
+      if (out.length >= max) break;
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean.slice(0, 160));
+    }
+    return out;
+  };
+  const web_queries = dedupeStrings(m.webSearchQueries, 6);
+  const image_queries = dedupeStrings(m.imageSearchQueries, 6);
+  const sources: ImageGroundingSource[] = [];
+  const seenUri = new Set<string>();
+  const addSource = (
+    rawUri: unknown,
+    rawTitle: unknown,
+    rawDomain: unknown,
+  ) => {
+    if (sources.length >= 8) return;
+    if (typeof rawUri !== 'string') return;
+    const uri = rawUri.trim();
+    if (!/^https?:\/\//i.test(uri) || seenUri.has(uri)) return;
+    seenUri.add(uri);
+    const title =
+      (typeof rawTitle === 'string' && rawTitle.trim()) ||
+      (typeof rawDomain === 'string' && rawDomain.trim()) ||
+      undefined;
+    sources.push(title ? { title: title.slice(0, 120), uri } : { uri });
+  };
+  if (Array.isArray(m.groundingChunks)) {
+    for (const chunk of m.groundingChunks) {
+      if (!chunk || typeof chunk !== 'object') continue;
+      const c = chunk as Record<string, unknown>;
+      if (c.web && typeof c.web === 'object') {
+        const w = c.web as Record<string, unknown>;
+        addSource(w.uri, w.title, w.domain);
+      }
+      if (c.image && typeof c.image === 'object') {
+        const img = c.image as Record<string, unknown>;
+        const uri =
+          typeof img.sourceUri === 'string' && img.sourceUri.trim()
+            ? img.sourceUri
+            : img.imageUri;
+        addSource(uri, img.title, img.domain);
+      }
+    }
+  }
+  if (!web_queries.length && !image_queries.length && !sources.length) {
+    return null;
+  }
+  return {
+    ...(web_queries.length ? { web_queries } : {}),
+    ...(image_queries.length ? { image_queries } : {}),
+    ...(sources.length ? { sources } : {}),
+  };
+}
+
+function mergeGrounding(
+  existing: ImageGrounding | undefined,
+  incoming: ImageGrounding,
+): ImageGrounding {
+  if (!existing) return incoming;
+  const mergeStrings = (a?: string[], b?: string[]) => {
+    const out = [...(a ?? [])];
+    const seen = new Set(out.map((s) => s.toLowerCase()));
+    for (const s of b ?? []) {
+      if (out.length >= 6) break;
+      const k = s.toLowerCase();
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(s);
+      }
+    }
+    return out;
+  };
+  const sources = [...(existing.sources ?? [])];
+  const seenUri = new Set(sources.map((s) => s.uri));
+  for (const s of incoming.sources ?? []) {
+    if (sources.length >= 8) break;
+    if (!seenUri.has(s.uri)) {
+      seenUri.add(s.uri);
+      sources.push(s);
+    }
+  }
+  const web_queries = mergeStrings(existing.web_queries, incoming.web_queries);
+  const image_queries = mergeStrings(
+    existing.image_queries,
+    incoming.image_queries,
+  );
+  return {
+    ...(web_queries.length ? { web_queries } : {}),
+    ...(image_queries.length ? { image_queries } : {}),
+    ...(sources.length ? { sources } : {}),
+  };
 }
 
 function summarizeResult(r: ToolResult): string {

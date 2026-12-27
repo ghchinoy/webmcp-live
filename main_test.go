@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/ghchinoy/livebridge"
+	"github.com/gorilla/websocket"
 	"google.golang.org/genai"
 )
 
@@ -70,7 +71,7 @@ func TestSecurityHeaders(t *testing.T) {
 	h := newMux(config{distDir: t.TempDir()}, &imageService{}, &liveBridge{})
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/health", nil))
-	if got := w.Header().Get("Permissions-Policy"); got != "tools=(self)" {
+	if got := w.Header().Get("Permissions-Policy"); got != "tools=(self), tool-composition=(self)" {
 		t.Errorf("Permissions-Policy = %q", got)
 	}
 	if got := w.Header().Get("X-Frame-Options"); got != "DENY" {
@@ -1702,5 +1703,43 @@ func TestImageGenerate_ReturnsGrounding(t *testing.T) {
 	}
 	if !resp.Grounded || resp.Grounding == nil || len(resp.Grounding.Sources) != 1 || resp.Grounding.Sources[0].URI != "https://www.nps.gov/goga" {
 		t.Errorf("resp = %+v, want grounded with NPS source", resp)
+	}
+}
+
+func TestLiveConnectError_UsesLivebridgeClassifier(t *testing.T) {
+	live := &liveBridge{
+		authMode:  authModeGeminiAPI,
+		backend:   backendGeminiAPI,
+		model:     "gemini-live-1",
+		sessions:  newSessionLimiter(4, 2),
+		connector: &failingConnector{err: errors.New("429 RESOURCE_EXHAUSTED: quota exceeded")},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(live.handle))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.WriteJSON(setupMessage{Voice: "Callirrhoe"}); err != nil {
+		t.Fatalf("write setup: %v", err)
+	}
+
+	var errFrame map[string]any
+	if err := conn.ReadJSON(&errFrame); err != nil {
+		t.Fatalf("read error frame: %v", err)
+	}
+	if errFrame["type"] != "error" || errFrame["code"] != "connect_failed" {
+		t.Errorf("errFrame = %+v, want connect_failed error", errFrame)
+	}
+	_, _, closeErr := conn.ReadMessage()
+	var ce *websocket.CloseError
+	if !errors.As(closeErr, &ce) {
+		t.Fatalf("expected CloseError, got %v", closeErr)
+	}
+	if ce.Code != websocket.CloseTryAgainLater {
+		t.Errorf("close code = %d, want %d (TryAgainLater)", ce.Code, websocket.CloseTryAgainLater)
 	}
 }

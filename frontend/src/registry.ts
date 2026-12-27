@@ -33,6 +33,7 @@ import {
   type WebmcpToolInfo,
   WebmcpToolHost,
   type WebmcpToolResult,
+  type WebmcpUserInteractionCallback,
 } from '@ghchinoy/livebridge';
 import type { ToolContext, ToolDef } from './tools';
 
@@ -50,6 +51,7 @@ export {
   type WebmcpExecMethod,
   type WebmcpSurface,
   type WebmcpSurfaceInit,
+  type WebmcpUserInteractionCallback,
 };
 
 export type RegisteredTool = WebmcpRegisteredTool;
