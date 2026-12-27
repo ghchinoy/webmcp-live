@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
 ### Added
 
 - **Security, Memory & Session Reliability Hardening (`main.go`, `security.go`, `images.go`, `live.go`, `frontend/src/app.ts`):**
@@ -127,7 +129,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - WCAG 2.2 `<board-thumbs>` semantic `<ul>` with 24×24 px sibling `<button>` delete controls and updated `/about` ("What is WebMCP?") explainer with canonical GitHub `FINDINGS.md` links.
   - One-time GCP bootstrap (`scripts/setup.sh`), Cloud Run deployment script (`scripts/deploy.sh`), deployment/production guides (`docs/deployment.md`, `docs/production-deployment.md`), and GitHub Actions CI.
 
-[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/ghchinoy/webmcp-live/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ghchinoy/webmcp-live/compare/v0.1.3...v0.2.0
